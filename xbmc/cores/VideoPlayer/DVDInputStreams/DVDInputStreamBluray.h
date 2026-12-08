@@ -66,7 +66,6 @@ public:
   int Read(uint8_t* buf, int buf_size) override;
   int ReadBlocks(uint8_t* buf, int lba, int num_blocks);
   int64_t Seek(int64_t offset, int whence) override;
-  void Abort() override;
   bool IsEOF() override;
   int64_t GetLength() override;
   int GetBlockSize() override { return 6144; }
@@ -141,6 +140,45 @@ public:
    */
   bool IsDefaultStream(int pid) const;
 
+  struct ClipTime
+  {
+    uint64_t inTime{0};
+    uint64_t startTime{0};
+  };
+
+  uint64_t GetReadPos() const { return m_readPos; }
+
+  /*!
+   * \brief Get the in time and start time (90 kHz) of the clip a byte was read from.
+   * \param readPos The position of the byte in the bytes Read returned since Open
+   * \return The clip time, or nothing without a clip and in navigation mode
+   */
+  std::optional<ClipTime> GetClipTime(uint64_t readPos) const;
+
+  //! hand the clip start held at a join to the demuxer opened after it
+  void ReleaseClipStart() { m_clipStartHeld = false; }
+  bool IsClipStartHeld() const { return !m_navmode && m_clipStartHeld && !m_clipStart.empty(); }
+
+  /*!
+   * \brief Select an audio stream of the current play item in libbluray in navigation mode, so
+   *        that the disc program and later play items keep it.
+   * \param pid The packet identifier of the stream
+   * \return True if the play item presents the stream, false otherwise or while an event is held
+   */
+  bool SetActiveAudioStream(int pid);
+
+  /*!
+   * \brief Select a subtitle stream of the current play item in libbluray in navigation mode, so
+   *        that the disc program and later play items keep it.
+   * \param pid The packet identifier of the stream
+   * \param visible Whether the subtitle stream is shown
+   * \return True if the play item presents the stream, false otherwise or while an event is held
+   */
+  bool SetActiveSubtitleStream(int pid, bool visible);
+
+  //! show or hide the presentation graphic stream libbluray last reported, in navigation mode
+  void SetSubtitleVisible(bool visible);
+
   void OverlayCallback(const BD_OVERLAY * const);
 #ifdef HAVE_LIBBLURAY_BDJ
   void OverlayCallbackARGB(const struct bd_argb_overlay_s * const);
@@ -193,14 +231,16 @@ protected:
   };
 
   SPlane m_planes[2];
-  enum EHoldState {
+  enum EHoldState
+  {
     HOLD_NONE = 0,
     HOLD_HELD,
     HOLD_DATA,
     HOLD_STILL,
     HOLD_ERROR,
-    HOLD_EXIT
   } m_hold = HOLD_NONE;
+  //! Units libbluray has failed to read since it last returned data
+  unsigned int m_readErrors = 0;
   BD_EVENT m_event;
 #ifdef HAVE_LIBBLURAY_BDJ
   struct bd_argb_buffer_s m_argb;
@@ -211,6 +251,14 @@ protected:
     void SetupPlayerSettings();
     void FreeTitleInfo();
     void FreeClipInfo();
+    void HoldClipStart(const uint8_t* buf, int size);
+    void DropClipStartOnJump();
+
+    /*!
+     * \brief Whether so many reads in a row have failed that the disc is taken to have gone.
+     * Only a successful read clears it, so no read is attempted once it is true.
+     */
+    bool HasGivenUpReading() const;
 
     /*!
      * \brief Read the clip information of a play item of the playlist being played.
@@ -233,6 +281,9 @@ protected:
      * \return True if the clip carries the stream, false otherwise
      */
     bool GetClipStreamLanguage(int pid, std::string& language) const;
+    void OpenClipSpan();
+    bool CanSelectStream() const;
+
     std::unique_ptr<CDVDInputStreamFile> m_pstream;
     std::string m_rootPath;
 
@@ -250,4 +301,18 @@ protected:
     std::chrono::steady_clock::time_point m_startWatchTime{};
     std::vector<PlaylistInformation> m_playedPlaylists;
     CCriticalSection m_statesLock;
+
+    struct ClipSpan
+    {
+      uint64_t readPos{0};
+      std::optional<ClipTime> time{};
+    };
+
+    uint64_t m_readPos{0};
+    std::vector<ClipSpan> m_clipSpans;
+    std::vector<uint8_t> m_clipStart;
+    size_t m_clipStartOffset{0};
+    bool m_clipStartHeld{false};
+    uint64_t m_clipStartEnd{0};
+    uint32_t m_pgStreamNumber{0};
 };

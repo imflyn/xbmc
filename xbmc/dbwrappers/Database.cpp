@@ -355,6 +355,33 @@ int CDatabase::GetSingleValueInt(const std::string& query) const
   return GetSingleValueInt(query, *m_pDS);
 }
 
+bool CDatabase::GetIntValues(const std::string& query, std::vector<int>& values) const
+{
+  values.clear();
+  if (!m_pDB || !m_pDS)
+    return false;
+
+  try
+  {
+    if (!m_pDS->query(query))
+      return false;
+
+    values.reserve(m_pDS->num_rows());
+    while (!m_pDS->eof())
+    {
+      values.push_back(m_pDS->fv(0).get_asInt());
+      m_pDS->next();
+    }
+    m_pDS->close();
+    return true;
+  }
+  catch (...)
+  {
+    CLog::LogF(LOGERROR, "Failed on query '{}'", query);
+  }
+  return false;
+}
+
 bool CDatabase::DeleteValues(const std::string& strTable, const Filter& filter /* = Filter() */)
 {
   std::string strQuery;
@@ -652,7 +679,7 @@ CDatabase::ConnectionState CDatabase::Connect(const std::string& dbName,
   try
   {
     // test if db already exists, if not we need to create the tables
-    if (!m_pDB->exists() && create)
+    if (create && !m_pDB->exists())
     {
       if (dbSettings.type == "sqlite3")
       {
@@ -762,25 +789,31 @@ void CDatabase::Interrupt()
   m_pDS->interrupt();
 }
 
-void CDatabase::BeginTransaction()
+bool CDatabase::BeginTransaction()
 {
   try
   {
     if (nullptr != m_pDB)
+    {
       m_pDB->start_transaction();
+      return true;
+    }
   }
   catch (...)
   {
     CLog::Log(LOGERROR, "database:begintransaction failed");
   }
+  return false;
 }
 
 bool CDatabase::CommitTransaction()
 {
+  // Without a database, nothing was begun or written
+  if (nullptr == m_pDB)
+    return false;
   try
   {
-    if (nullptr != m_pDB)
-      m_pDB->commit_transaction();
+    m_pDB->commit_transaction();
   }
   catch (...)
   {

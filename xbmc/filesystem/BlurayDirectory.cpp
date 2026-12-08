@@ -22,7 +22,7 @@
 #include "filesystem/BlurayCallback.h"
 #include "filesystem/Directory.h"
 #include "filesystem/DirectoryFactory.h"
-#include "language/LangInfo.h"
+#include "language/Language.h"
 #if defined(HAS_UDFREAD)
 #include "filesystem/UDFContext.h"
 #endif
@@ -52,7 +52,6 @@
 #include <fmt/ranges.h>
 #include <libbluray/bluray-version.h>
 #include <libbluray/bluray.h>
-#include <libbluray/log_control.h>
 
 using namespace std::chrono_literals;
 
@@ -155,15 +154,16 @@ bool GetPlaylistInfoFromDisc(const CURL& url,
   {
     const std::string path{GetCachePath(url, realPath)};
 
-    // Check cache
-    if (!CServiceBroker::GetBlurayDiscCache()->GetPlaylistStreamInfo(path, playlist, streams))
+    // Read once for each clip, as the playlists of a disc's extras often play parts of one
+    const std::string clipFiles{GetStreamClipFiles(bpi)};
+    if (!CServiceBroker::GetBlurayDiscCache()->GetClipStreamInfo(path, clipFiles, streams))
     {
       // Retrieve from disc
       if (!CM2TSParser::GetStreams(url, bpi, streams))
         return false;
 
       // Cache and return
-      CServiceBroker::GetBlurayDiscCache()->SetPlaylistStreamInfo(path, playlist, streams);
+      CServiceBroker::GetBlurayDiscCache()->SetClipStreamInfo(path, clipFiles, streams);
     }
   }
 
@@ -187,7 +187,8 @@ bool GetPlaylistsFromDisc(const CURL& url,
     return false;
 
   // Get information on all playlists
-  CRegExp pl{true, CRegExp::autoUtf8, R"((\d{5}.mpls))"};
+  // Anchored, as the folder can hold other files named after a playlist (eg. 00000.mpls.hash)
+  CRegExp pl{true, CRegExp::autoUtf8, R"(^(\d{5})\.mpls$)"};
   for (const auto& title : allTitles)
   {
     const CURL url3{title->GetPath()};
@@ -402,7 +403,7 @@ void AddPlaylists(const CURL& url,
 template<typename Streams>
 std::string LanguagesOf(const Streams& streams)
 {
-  const auto language = [](const auto& stream) { return stream.language.AsBcp47(); };
+  const auto language = [](const auto& stream) { return stream.language.ToString(); };
   return fmt::format("{}", fmt::join(streams | std::views::transform(language), ","));
 }
 } // namespace
@@ -1013,10 +1014,7 @@ bool CBlurayDirectory::EnsureBlurayOpen()
     return false;
   }
 
-  bd_set_debug_handler(CBlurayCallback::bluray_logger);
-  bd_set_debug_mask(DBG_CRIT | DBG_BLURAY | DBG_NAV);
-
-  m_bd = bd_init();
+  m_bd = CBlurayCallback::Init();
 
   if (!m_bd)
   {
@@ -1024,15 +1022,19 @@ bool CBlurayDirectory::EnsureBlurayOpen()
     return false;
   }
 
-  const std::string menuLang{g_langInfo.GetDVDMenuLanguage().AsIso6392T()};
+  const std::string menuLang{KODI::LANGUAGE::CLanguage::GetInstance().UI().AsIso6392T()};
   bd_set_player_setting_str(m_bd, BLURAY_PLAYER_SETTING_MENU_LANG, menuLang.c_str());
 
+  std::unique_lock opening(CBlurayCallback::OpenLock());
   if (!bd_open_files(m_bd, &m_realPath, CBlurayCallback::dir_open, CBlurayCallback::file_open))
   {
+    opening.unlock();
     CLog::LogF(LOGERROR, "Failed to open {}", CURL::GetRedacted(m_realPath));
     Dispose();
     return false;
   }
+  // A disc without an index has its metadata parsed by the first title info otherwise
+  bd_get_meta(m_bd);
   m_blurayInitialized = true;
 
   return true;

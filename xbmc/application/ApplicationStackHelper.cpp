@@ -16,14 +16,16 @@
 #include "cores/VideoPlayer/DVDFileInfo.h"
 #include "filesystem/Directory.h"
 #include "filesystem/StackDirectory.h"
+#include "profiles/ProfileManager.h"
 #include "settings/AdvancedSettings.h"
 #include "settings/MediaSettings.h"
 #include "settings/SettingsComponent.h"
 #include "utils/ItemProperties.h"
-#include "utils/StringUtils.h"
+#include "utils/SaveFileStateJob.h"
 #include "utils/URIUtils.h"
 #include "utils/log.h"
 #include "video/VideoDatabase.h"
+#include "video/VideoLibrary.h"
 #include "video/VideoUtils.h"
 
 #include <algorithm>
@@ -167,11 +169,33 @@ bool CApplicationStackHelper::ProcessNextPartInBookmark(CFileItem& item, CBookma
 
   if (std::optional<int> nextPart{KODI::VIDEO::UTILS::GetNextPartFromBookmark(bookmark)}; nextPart)
   {
+    // An earlier version could save a part past the last one
+    if (*nextPart < 0 || *nextPart >= m_originalStackItems.Size())
+    {
+      CLog::LogF(LOGWARNING, "Ignoring resume part {} for stack of {} parts", *nextPart,
+                 m_originalStackItems.Size());
+      bookmark = CBookmark{};
+      return false;
+    }
+
     // This updates the FileItem with the next part in the stack
     item = SetStackPartAsCurrent(*nextPart);
-    bookmark.timeInSeconds = 0.0;
-    bookmark.playerState.clear();
-    CLog::LogF(LOGDEBUG, "Next part in stack is {}", item.GetDynPath());
+    // Resume within the part (time is relative to it) or from its start
+    if (std::optional<std::string> state{
+            KODI::VIDEO::UTILS::GetNextPartPlayerStateFromBookmark(bookmark)};
+        state)
+    {
+      bookmark.playerState = *state;
+      // The input stream reads a disc's resume state from the item (eg. a Blu-ray playlist)
+      item.GetVideoInfoTag()->SetResumePoint(bookmark);
+    }
+    else
+    {
+      bookmark.timeInSeconds = 0.0;
+      bookmark.playerState.clear();
+    }
+    CLog::LogF(LOGDEBUG, "Next part in stack is {} (resume at {}s)", item.GetDynPath(),
+               bookmark.timeInSeconds);
     return true;
   }
   return false;
@@ -204,20 +228,15 @@ void CApplicationStackHelper::GetStackPartAndOptions(CFileItem& item,
     start = std::chrono::milliseconds(item.GetStartOffset());
     if (start == STARTOFFSET_RESUME_MS)
     {
-      CVideoDatabase db;
-      if (db.Open())
+      CBookmark bookmark;
+      if (KODI::VIDEO::LIBRARY::GetResumeBookMark(path, bookmark))
       {
-        CBookmark bookmark;
-        if (db.GetResumeBookMark(path, bookmark))
-        {
-          updated = ProcessNextPartInBookmark(item, bookmark);
-          start = std::chrono::duration_cast<std::chrono::milliseconds>(
-              std::chrono::duration<double>(bookmark.timeInSeconds));
-          options.starttime = bookmark.timeInSeconds;
-          options.state = bookmark.playerState;
-          item.SetStartOffset(STARTOFFSET_RESUME);
-        }
-        db.Close();
+        updated = ProcessNextPartInBookmark(item, bookmark);
+        start = std::chrono::duration_cast<std::chrono::milliseconds>(
+            std::chrono::duration<double>(bookmark.timeInSeconds));
+        options.starttime = bookmark.timeInSeconds;
+        options.state = bookmark.playerState;
+        item.SetStartOffset(STARTOFFSET_RESUME);
       }
     }
   }
@@ -226,6 +245,13 @@ void CApplicationStackHelper::GetStackPartAndOptions(CFileItem& item,
   if (!updated)
   {
     m_currentStackPosition = GetStackPartNumberAtTime(start);
+
+    // Disc stack parts beyond those already played have no times, so use the requested part
+    if (const int startPart{item.GetStartPartNumber() - 1}; !restart && startPart > 0 &&
+                                                            startPart >= m_knownStackParts &&
+                                                            startPart < m_originalStackItems.Size())
+      m_currentStackPosition = startPart;
+
     item = *m_originalStackItems.Get(m_currentStackPosition);
     options.starttime =
         std::chrono::duration<double>(start - GetStackPartStartTime(m_currentStackPosition))
@@ -287,9 +313,15 @@ bool CApplicationStackHelper::UpdateDiscStackAndTimes(const CFileItem& playedFil
   return true;
 }
 
-void CApplicationStackHelper::SetNextPartBookmark(const std::string& path)
+void CApplicationStackHelper::SetNextPartBookmark()
 {
   std::unique_lock stackLock(m_critSection);
+
+  if (m_stackMap.empty() || !CServiceBroker::GetSettingsComponent()
+                                 ->GetProfileManager()
+                                 ->GetCurrentProfile()
+                                 .canWriteDatabases())
+    return;
 
   // When parts are played completely but the size of subsequent parts is not known (ie. blurays)
   //  then setting the time and total time as the parts played and total parts will show progress as a fraction
@@ -298,14 +330,12 @@ void CApplicationStackHelper::SetNextPartBookmark(const std::string& path)
   bookmark.timeInSeconds = GetCurrentPartNumber();
   bookmark.totalTimeInSeconds = GetTotalPartNumbers();
 
-  bookmark.playerState = StringUtils::Format("<nextpart>{}</nextpart>", GetCurrentPartNumber());
+  bookmark.playerState = KODI::VIDEO::UTILS::MakeNextPartPlayerState(GetCurrentPartNumber(), "");
 
-  CVideoDatabase db;
-  if (db.Open())
-  {
-    db.AddBookMarkToFile(path, bookmark, CBookmark::RESUME);
-    db.Close();
-  }
+  // Kept where closing the stack's last part keeps it, which is where it is read back
+  KODI::VIDEO::LIBRARY::AddBookMarkToFile(
+      CSaveFileState::ProgressTrackingFileOf(*m_stackMap.begin()->second->stackItem), bookmark,
+      CBookmark::RESUME);
 }
 
 bool CApplicationStackHelper::IsPlayingStack() const

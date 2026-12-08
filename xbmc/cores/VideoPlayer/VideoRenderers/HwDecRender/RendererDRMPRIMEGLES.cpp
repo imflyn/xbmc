@@ -232,10 +232,12 @@ bool CRendererDRMPRIMEGLES::Configure(const VideoPicture& picture,
   {
     CLog::Log(LOGERROR,
               "RendererDRMPRIMEGLES::Configure: fourcc {:#x} cannot be converted to limited "
-              "range; switching videoscreen.limitedrange off so the GUI matches the video",
+              "range; switching the limited colour range off so the GUI matches the video",
               sourceFourcc);
-    CServiceBroker::GetSettingsComponent()->GetSettings()->SetBool(
-        CSettings::SETTING_VIDEOSCREEN_LIMITEDRANGE, false);
+    const auto rangeSettings = CServiceBroker::GetSettingsComponent()->GetSettings();
+    rangeSettings->SetBool(CSettings::SETTING_VIDEOSCREEN_LIMITEDRANGE, false);
+    if (rangeSettings->GetSetting("videoscreen.colorrange"))
+      rangeSettings->SetInt("videoscreen.colorrange", 0);
   }
 
   winSystem->SetColorimetry(&picture);
@@ -319,7 +321,13 @@ void CRendererDRMPRIMEGLES::ReleaseBuffer(int index)
 
 bool CRendererDRMPRIMEGLES::NeedBuffer(int index)
 {
-  return !m_buffers[index].fence->IsSignaled();
+  BUFFER& buf = m_buffers[index];
+
+  // Creating a fence flushes, which must not happen before eglSwapBuffers; this runs between frames
+  if (!buf.fence->HasFence())
+    buf.fence->CreateFence();
+
+  return !buf.fence->IsSignaled();
 }
 
 CRenderInfo CRendererDRMPRIMEGLES::GetRenderInfo()
@@ -409,6 +417,20 @@ bool CRendererDRMPRIMEGLES::ConfigChanged(const VideoPicture& picture)
   return false;
 }
 
+bool CRendererDRMPRIMEGLES::SupportsLiveHDRMetadata() const
+{
+  return CServiceBroker::GetWinSystem()->SupportsLiveHDRMetadata();
+}
+
+bool CRendererDRMPRIMEGLES::UpdateLightMetadata(const VideoPicture& picture)
+{
+  // The metadata lives on the connector and there are no per buffer copies to update
+  if (!m_passthroughHDR || !SupportsLiveHDRMetadata())
+    return true;
+
+  return CServiceBroker::GetWinSystem()->RefreshHDRLightMetadata(&picture);
+}
+
 void CRendererDRMPRIMEGLES::Render(unsigned int flags, int index)
 {
   BUFFER& buf = m_buffers[index];
@@ -494,7 +516,6 @@ void CRendererDRMPRIMEGLES::Render(unsigned int flags, int index)
     glBindTexture(GL_TEXTURE_2D, 0);
 
     buf.fence->DestroyFence();
-    buf.fence->CreateFence();
     return;
   }
 
@@ -506,7 +527,6 @@ void CRendererDRMPRIMEGLES::Render(unsigned int flags, int index)
   DrawTexture(*renderSystem, texture->GetTexture(), m_rotatedDestCoords);
 
   buf.fence->DestroyFence();
-  buf.fence->CreateFence();
 }
 
 void CRendererDRMPRIMEGLES::DrawTexture(CRenderSystemGLES& renderSystem,

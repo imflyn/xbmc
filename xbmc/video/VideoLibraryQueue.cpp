@@ -13,6 +13,7 @@
 #include "Util.h"
 #include "guilib/GUIComponent.h"
 #include "guilib/GUIWindowManager.h"
+#include "video/geometry/ContentGeometryScanner.h"
 #include "video/jobs/VideoLibraryCleaningJob.h"
 #include "video/jobs/VideoLibraryJob.h"
 #include "video/jobs/VideoLibraryMarkWatchedJob.h"
@@ -22,6 +23,7 @@
 #include "video/jobs/VideoLibraryScanningJob.h"
 
 #include <algorithm>
+#include <cstring>
 #include <mutex>
 #include <ranges>
 #include <utility>
@@ -53,6 +55,9 @@ bool CVideoLibraryQueue::IsScanningLibrary() const
   // check if the library is being cleaned synchronously
   if (m_cleaning)
     return true;
+
+  // The jobs are added and removed on other threads
+  std::unique_lock lock(m_critical);
 
   // check if the library is being scanned asynchronously
   VideoLibraryJobMap::const_iterator scanningJobs = m_jobs.find(CVideoLibraryScanningJob::TYPE);
@@ -175,9 +180,11 @@ void CVideoLibraryQueue::RefreshItem(std::shared_ptr<CFileItem> item,
 }
 
 bool CVideoLibraryQueue::RefreshItemModal(std::shared_ptr<CFileItem> item,
-                                          bool forceRefresh /* = true */,
-                                          bool refreshAll /* = false */)
+                                          bool forceRefresh,
+                                          bool refreshAll,
+                                          bool& removed)
 {
+  removed = false;
   // we can't perform a modal item refresh if other jobs are running
   if (IsRunning())
     return false;
@@ -187,6 +194,7 @@ bool CVideoLibraryQueue::RefreshItemModal(std::shared_ptr<CFileItem> item,
 
   bool result = refreshingJob.DoModal();
   m_modal = false;
+  removed = refreshingJob.RemovedItem();
 
   return result;
 }
@@ -300,6 +308,9 @@ void CVideoLibraryQueue::OnJobComplete(unsigned int jobID, bool success, CJob *j
   {
     if (QueueEmpty())
       Refresh();
+
+    if (std::strcmp(job->GetType(), CVideoLibraryScanningJob::TYPE) == 0)
+      KODI::VIDEO::GEOMETRY::CContentGeometryScanner::GetInstance().Sweep();
   }
 
   {

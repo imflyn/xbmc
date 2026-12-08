@@ -38,9 +38,17 @@
 #include "windowing/WinSystem.h"
 
 #include <algorithm>
+#include <string_view>
 
 using namespace KODI;
 using namespace UTILS;
+
+namespace
+{
+// Each stream selection makes the previous announcement obsolete, so tagging them with a
+// common group lets the newly selected stream be announced right away.
+constexpr std::string_view STREAM_TOAST_GROUP{"player.stream"};
+} // unnamed namespace
 
 CPlayerController::CPlayerController()
 {
@@ -78,7 +86,7 @@ bool CPlayerController::OnAction(const CAction &action)
               CGUIDialogKaiToast::Info,
               CServiceBroker::GetResourcesComponent().GetLocalizeStrings().Get(287),
               CServiceBroker::GetResourcesComponent().GetLocalizeStrings().Get(10005), DisplTime,
-              false, MsgTime);
+              false, MsgTime, STREAM_TOAST_GROUP);
           return true;
         }
 
@@ -107,7 +115,7 @@ bool CPlayerController::OnAction(const CAction &action)
         CGUIDialogKaiToast::QueueNotification(
             CGUIDialogKaiToast::Info,
             CServiceBroker::GetResourcesComponent().GetLocalizeStrings().Get(287), sub, DisplTime,
-            false, MsgTime);
+            false, MsgTime, STREAM_TOAST_GROUP);
         return true;
       }
 
@@ -174,7 +182,7 @@ bool CPlayerController::OnAction(const CAction &action)
         CGUIDialogKaiToast::QueueNotification(
             CGUIDialogKaiToast::Info,
             CServiceBroker::GetResourcesComponent().GetLocalizeStrings().Get(287), sub, DisplTime,
-            false, MsgTime);
+            false, MsgTime, STREAM_TOAST_GROUP);
         return true;
       }
 
@@ -303,39 +311,13 @@ bool CPlayerController::OnAction(const CAction &action)
             CServiceBroker::GetResourcesComponent().GetLocalizeStrings().Get(38031);
         caption += StringUtils::Format(" ({}/{})", newIndex + 1, streams.size());
         CGUIDialogKaiToast::QueueNotification(CGUIDialogKaiToast::Info, caption, it->name,
-                                              DisplTime, false, MsgTime);
+                                              DisplTime, false, MsgTime, STREAM_TOAST_GROUP);
         return true;
       }
 
       case ACTION_DIALOG_SELECT_VIDEO:
       {
         VIDEO::GUILIB::OpenDialogSelectVideoStream();
-        return true;
-      }
-
-      case ACTION_ZOOM_IN:
-      {
-        CVideoSettings vs = appPlayer->GetVideoSettings();
-        vs.m_CustomZoomAmount += 0.01f;
-        if (vs.m_CustomZoomAmount > 2.f)
-          vs.m_CustomZoomAmount = 2.f;
-        vs.m_ViewMode = ViewModeCustom;
-        appPlayer->SetRenderViewMode(ViewModeCustom, vs.m_CustomZoomAmount, vs.m_CustomPixelRatio,
-                                     vs.m_CustomVerticalShift, vs.m_CustomNonLinStretch);
-        ShowSlider(action.GetID(), 216, vs.m_CustomZoomAmount, 0.5f, 0.1f, 2.0f);
-        return true;
-      }
-
-      case ACTION_ZOOM_OUT:
-      {
-        CVideoSettings vs = appPlayer->GetVideoSettings();
-        vs.m_CustomZoomAmount -= 0.01f;
-        if (vs.m_CustomZoomAmount < 0.5f)
-          vs.m_CustomZoomAmount = 0.5f;
-        vs.m_ViewMode = ViewModeCustom;
-        appPlayer->SetRenderViewMode(ViewModeCustom, vs.m_CustomZoomAmount, vs.m_CustomPixelRatio,
-                                     vs.m_CustomVerticalShift, vs.m_CustomNonLinStretch);
-        ShowSlider(action.GetID(), 216, vs.m_CustomZoomAmount, 0.5f, 0.1f, 2.0f);
         return true;
       }
 
@@ -346,7 +328,7 @@ bool CPlayerController::OnAction(const CAction &action)
         if (vs.m_CustomPixelRatio > 2.f)
           vs.m_CustomPixelRatio = 2.f;
         vs.m_ViewMode = ViewModeCustom;
-        appPlayer->SetRenderViewMode(ViewModeCustom, vs.m_CustomZoomAmount, vs.m_CustomPixelRatio,
+        appPlayer->SetRenderViewMode(ViewModeCustom, vs.m_CustomPixelRatio,
                                      vs.m_CustomVerticalShift, vs.m_CustomNonLinStretch);
         ShowSlider(action.GetID(), 217, vs.m_CustomPixelRatio, 0.5f, 0.1f, 2.0f);
         return true;
@@ -359,7 +341,7 @@ bool CPlayerController::OnAction(const CAction &action)
         if (vs.m_CustomPixelRatio < 0.5f)
           vs.m_CustomPixelRatio = 0.5f;
         vs.m_ViewMode = ViewModeCustom;
-        appPlayer->SetRenderViewMode(ViewModeCustom, vs.m_CustomZoomAmount, vs.m_CustomPixelRatio,
+        appPlayer->SetRenderViewMode(ViewModeCustom, vs.m_CustomPixelRatio,
                                      vs.m_CustomVerticalShift, vs.m_CustomNonLinStretch);
         ShowSlider(action.GetID(), 217, vs.m_CustomPixelRatio, 0.5f, 0.1f, 2.0f);
         return true;
@@ -372,7 +354,7 @@ bool CPlayerController::OnAction(const CAction &action)
         if (vs.m_CustomVerticalShift < -2.0f)
           vs.m_CustomVerticalShift = -2.0f;
         vs.m_ViewMode = ViewModeCustom;
-        appPlayer->SetRenderViewMode(ViewModeCustom, vs.m_CustomZoomAmount, vs.m_CustomPixelRatio,
+        appPlayer->SetRenderViewMode(ViewModeCustom, vs.m_CustomPixelRatio,
                                      vs.m_CustomVerticalShift, vs.m_CustomNonLinStretch);
         ShowSlider(action.GetID(), 225, vs.m_CustomVerticalShift, -2.0f, 0.1f, 2.0f);
         return true;
@@ -385,7 +367,7 @@ bool CPlayerController::OnAction(const CAction &action)
         if (vs.m_CustomVerticalShift > 2.0f)
           vs.m_CustomVerticalShift = 2.0f;
         vs.m_ViewMode = ViewModeCustom;
-        appPlayer->SetRenderViewMode(ViewModeCustom, vs.m_CustomZoomAmount, vs.m_CustomPixelRatio,
+        appPlayer->SetRenderViewMode(ViewModeCustom, vs.m_CustomPixelRatio,
                                      vs.m_CustomVerticalShift, vs.m_CustomNonLinStretch);
         ShowSlider(action.GetID(), 225, vs.m_CustomVerticalShift, -2.0f, 0.1f, 2.0f);
         return true;
@@ -636,7 +618,7 @@ bool CPlayerController::NextAudioStream()
   std::string caption = CServiceBroker::GetResourcesComponent().GetLocalizeStrings().Get(460);
   caption += StringUtils::Format(" ({}/{})", newIndex + 1, streams.size());
   CGUIDialogKaiToast::QueueNotification(CGUIDialogKaiToast::Info, caption, textInfo, DisplTime,
-                                        false, MsgTime);
+                                        false, MsgTime, STREAM_TOAST_GROUP);
   return true;
 }
 

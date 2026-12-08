@@ -138,9 +138,9 @@ dependent_option(ENABLE_INTERNAL_MARIADBCLIENT "Enable internal mariadb-c-connec
 dependent_option(ENABLE_INTERNAL_NLOHMANNJSON "Enable internal nlohmannjson?")
 dependent_option(ENABLE_INTERNAL_SWIG "Enable internal swig?")
 dependent_option(ENABLE_INTERNAL_UDFREAD "Enable internal libudfread?")
-dependent_option(ENABLE_INTERNAL_XSLT "Enable internal libxslt?")
 dependent_option(ENABLE_INTERNAL_ZSTD "Enable internal Zstandard?")
 dependent_option(ENABLE_INTERNAL_FRIBIDI "Enable internal fribidi?")
+dependent_option(ENABLE_INTERNAL_LIBXML2 "Enable internal libxml2?")
 
 # If ENABLE_INTERNAL_FMT is ON, we force ENABLE_INTERNAL_SPDLOG ON as it has a hard
 # dependency on fmt
@@ -296,7 +296,6 @@ set(optional_deps Alsa>=1.0.27
                   Sndio
                   UDEV
                   Udfread
-                  XSLT
                   ${PLATFORM_OPTIONAL_DEPS})
 
 # Remove excluded platform specific optional_deps
@@ -362,6 +361,7 @@ find_addon_xml_in_files(${outputFilterRegex})
 if(TARGET ${APP_NAME_LC}::Alsa AND TARGET ${APP_NAME_LC}::PulseAudio)
   list(APPEND AUDIO_BACKENDS_LIST "alsa+pulseaudio")
 endif()
+list(APPEND AUDIO_BACKENDS_LIST "null")
 
 # Compile Info
 add_custom_command(OUTPUT ${CORE_BUILD_DIR}/xbmc/CompileInfo.cpp
@@ -628,6 +628,13 @@ if(HOST_CAN_EXECUTE_TARGET AND ENABLE_TESTING)
     set_tests_properties(${tcp_server_tests} PROPERTIES RESOURCE_LOCK tcp_server_port)
   endif()
   unset(tcp_server_tests)
+  # The MySQL transaction tests share a table on the server they are pointed at.
+  get_property(mysql_transaction_tests DIRECTORY PROPERTY TESTS)
+  list(FILTER mysql_transaction_tests INCLUDE REGEX "^TestDatabaseTransactionsMysql\\.")
+  if(mysql_transaction_tests)
+    set_tests_properties(${mysql_transaction_tests} PROPERTIES RESOURCE_LOCK kodi_test_transactions)
+  endif()
+  unset(mysql_transaction_tests)
   find_program(TEST_DPKG_DEB_EXECUTABLE NAMES dpkg-deb)
   find_program(TEST_RSYNC_EXECUTABLE NAMES rsync)
   if(TEST_DPKG_DEB_EXECUTABLE AND TEST_RSYNC_EXECUTABLE)

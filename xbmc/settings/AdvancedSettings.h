@@ -8,7 +8,6 @@
 
 #pragma once
 
-#include "language/LangInfo.h"
 #include "media/MediaSection.h"
 #include "pictures/PictureScalingAlgorithm.h"
 #include "settings/lib/ISettingCallback.h"
@@ -189,6 +188,9 @@ class CAdvancedSettings : public ISettingCallback, public ISettingsHandler
     int m_musicPercentSeekBackwardBig;
     int m_videoIgnoreSecondsAtStart;
     float m_videoIgnorePercentAtEnd;
+
+    //! \brief Share of a title's samples a second shape needs before content counts as varying.
+    float m_videoContentGeometryVariesShare;
     float m_audioApplyDrc;
     unsigned int m_maxPassthroughOffSyncDuration = 50; // when 50 ms off adjust
     bool m_AllowMultiChannelFloat = false; // Android only switch to be removed in v22
@@ -204,6 +206,8 @@ class CAdvancedSettings : public ISettingCallback, public ISettingsHandler
     bool m_DXVACheckCompatibility;
     bool m_DXVACheckCompatibilityPresent;
     int  m_videoFpsDetect;
+    float m_gamesPacingMarginMs;
+    float m_minTempo;
     float m_maxTempo;
     bool m_videoPreferStereoStream = false;
 
@@ -237,7 +241,6 @@ class CAdvancedSettings : public ISettingCallback, public ISettingsHandler
     bool m_autoMountOpticalMedia{true};
 
     bool m_fullScreenOnMovieStart;
-    std::string m_cachePath;
     std::string m_videoCleanDateTimeRegExp;
     std::string m_videoFilenameAttributePairsRegExp;
     std::vector<std::string> m_videoCleanStringRegExps;
@@ -315,8 +318,6 @@ class CAdvancedSettings : public ISettingCallback, public ISettingsHandler
     bool m_parseBlurayProjectFile{true};
     bool m_bNoRemoteArtWithLocalScraper{false};
     bool m_ignoreFolderNamesInArchives{true};
-
-    CLangInfo::Tokens m_vecTokens;
 
     int m_iEpgUpdateCheckInterval;  // seconds
     int m_iEpgCleanupInterval;      // seconds
@@ -434,6 +435,8 @@ class CAdvancedSettings : public ISettingCallback, public ISettingsHandler
     std::string m_userAgent;
     uint32_t m_nfsTimeout;
     int m_nfsRetries;
+    uint32_t m_nfsMaxConnections; // per export
+    uint32_t m_smbMaxConnections; // per server, where libsmbclient takes calls on several threads
 
   private:
     void Initialize();

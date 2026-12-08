@@ -39,7 +39,8 @@
 #include "guilib/guiinfo/GUIInfoLabels.h"
 #include "imagefiles/ImageFileURL.h"
 #include "interfaces/AnnouncementManager.h"
-#include "language/LangInfo.h"
+#include "language/Language.h"
+#include "media/LibraryQuery.h"
 #include "messaging/helpers/DialogHelper.h"
 #include "messaging/helpers/DialogOKHelper.h"
 #include "music/MusicDbPaths.h"
@@ -52,7 +53,6 @@
 #ifdef HAS_OPTICAL_DRIVE
 #include "network/cddb.h"
 #endif // HAS_OPTICAL_DRIVE
-#include "playlists/SmartPlayList.h"
 #include "profiles/ProfileManager.h"
 #include "settings/AdvancedSettings.h"
 #include "settings/MediaSourceSettings.h"
@@ -102,24 +102,19 @@ constexpr size_t MIN_FULL_SEARCH_LENGTH = 3;
 
 void AnnounceRemove(MEDIA::TYPE content, int id)
 {
-  CVariant data;
-  data["type"] = NameOf(content);
-  data["id"] = id;
-  if (CMusicLibraryQueue::GetInstance().IsScanningLibrary())
-    data["transaction"] = true;
-  CServiceBroker::GetAnnouncementManager()->Announce(ANNOUNCEMENT::AudioLibrary, "OnRemove", data);
+  CServiceBroker::GetAnnouncementManager()->Announce(
+      ANNOUNCEMENT::AudioLibraryEvent{ANNOUNCEMENT::EVENT::LIBRARY::Remove{
+          content, id, CMusicLibraryQueue::GetInstance().IsScanningLibrary()}});
 }
 
 void AnnounceUpdate(MEDIA::TYPE content, int id, bool added = false)
 {
-  CVariant data;
-  data["type"] = NameOf(content);
-  data["id"] = id;
-  if (CMusicLibraryQueue::GetInstance().IsScanningLibrary())
-    data["transaction"] = true;
-  if (added)
-    data["added"] = true;
-  CServiceBroker::GetAnnouncementManager()->Announce(ANNOUNCEMENT::AudioLibrary, "OnUpdate", data);
+  CServiceBroker::GetAnnouncementManager()->Announce(
+      ANNOUNCEMENT::AudioLibraryEvent{ANNOUNCEMENT::EVENT::LIBRARY::Update{
+          .type = content,
+          .id = id,
+          .transaction = CMusicLibraryQueue::GetInstance().IsScanningLibrary(),
+          .added = added}});
 }
 
 class CTemporaryTable
@@ -1262,14 +1257,19 @@ int CMusicDatabase::AddSong(const int idSong,
 
 bool CMusicDatabase::GetSong(int idSong, CSong& song)
 {
+  return TryGetSong(idSong, song) == GetResult::Ok;
+}
+
+CMusicDatabase::GetResult CMusicDatabase::TryGetSong(int idSong, CSong& song)
+{
   try
   {
     song.Clear();
 
     if (nullptr == m_pDB)
-      return false;
+      return GetResult::Error;
     if (nullptr == m_pDS)
-      return false;
+      return GetResult::Error;
 
     std::string strSQL =
         PrepareSQL("SELECT songview.*,songartistview.* FROM songview "
@@ -1279,12 +1279,12 @@ bool CMusicDatabase::GetSong(int idSong, CSong& song)
                    idSong);
 
     if (!m_pDS->query(strSQL))
-      return false;
+      return GetResult::Error;
     int iRowsFound = m_pDS->num_rows();
     if (iRowsFound == 0)
     {
       m_pDS->close();
-      return false;
+      return GetResult::NotFound;
     }
 
     int songArtistOffset = song_enumCount;
@@ -1303,14 +1303,14 @@ bool CMusicDatabase::GetSong(int idSong, CSong& song)
       m_pDS->next();
     }
     m_pDS->close(); // cleanup recordset data
-    return true;
+    return GetResult::Ok;
   }
   catch (...)
   {
     CLog::LogF(LOGERROR, "({}) failed", idSong);
   }
 
-  return false;
+  return GetResult::Error;
 }
 
 bool CMusicDatabase::UpdateSong(CSong& song, bool bArtists /*= true*/, bool bArtistLinks /*= true*/)
@@ -1656,15 +1656,25 @@ int CMusicDatabase::UpdateAlbum(int idAlbum,
 
 bool CMusicDatabase::GetAlbum(int idAlbum, CAlbum& album, bool getSongs /* = true */)
 {
+  if (TryGetAlbum(idAlbum, album, getSongs) != GetResult::Ok)
+    return false;
+
+  return !getSongs || !album.songs.empty();
+}
+
+CMusicDatabase::GetResult CMusicDatabase::TryGetAlbum(int idAlbum,
+                                                      CAlbum& album,
+                                                      bool getSongs /* = true */)
+{
   try
   {
     if (nullptr == m_pDB)
-      return false;
+      return GetResult::Error;
     if (nullptr == m_pDS)
-      return false;
+      return GetResult::Error;
 
     if (idAlbum == -1)
-      return false; // not in the database
+      return GetResult::NotFound; // not in the database
 
     //Get album, song and album song info data using separate queries/datasets because we can have
     //multiple roles per artist for songs and that makes a single combined join impractical
@@ -1679,11 +1689,11 @@ bool CMusicDatabase::GetAlbum(int idAlbum, CAlbum& album, bool getSongs /* = tru
 
     CLog::Log(LOGDEBUG, "{}", sql);
     if (!m_pDS->query(sql))
-      return false;
+      return GetResult::Error;
     if (m_pDS->num_rows() == 0)
     {
       m_pDS->close();
-      return false;
+      return GetResult::NotFound;
     }
 
     int albumArtistOffset = album_enumCount;
@@ -1714,11 +1724,11 @@ bool CMusicDatabase::GetAlbum(int idAlbum, CAlbum& album, bool getSongs /* = tru
 
       CLog::Log(LOGDEBUG, "{}", sql);
       if (!m_pDS->query(sql))
-        return false;
+        return GetResult::Error;
       if (m_pDS->num_rows() == 0) //Album with no songs
       {
         m_pDS->close();
-        return false;
+        return GetResult::Ok;
       }
 
       int songArtistOffset = song_enumCount;
@@ -1747,14 +1757,14 @@ bool CMusicDatabase::GetAlbum(int idAlbum, CAlbum& album, bool getSongs /* = tru
       m_pDS->close(); // cleanup recordset data
     }
 
-    return true;
+    return GetResult::Ok;
   }
   catch (...)
   {
     CLog::LogF(LOGERROR, "({}) failed", idAlbum);
   }
 
-  return false;
+  return GetResult::Error;
 }
 
 bool CMusicDatabase::ClearAlbumLastScrapedTime(int idAlbum)
@@ -2133,18 +2143,25 @@ bool CMusicDatabase::UpdateArtistScrapedMBID(int idArtist,
 
 bool CMusicDatabase::GetArtist(int idArtist, CArtist& artist, bool fetchAll /* = false */)
 {
+  return TryGetArtist(idArtist, artist, fetchAll) == GetResult::Ok;
+}
+
+CMusicDatabase::GetResult CMusicDatabase::TryGetArtist(int idArtist,
+                                                       CArtist& artist,
+                                                       bool fetchAll /* = false */)
+{
   try
   {
     auto start = std::chrono::steady_clock::now();
     if (nullptr == m_pDB)
-      return false;
+      return GetResult::Error;
     if (nullptr == m_pDS)
-      return false;
+      return GetResult::Error;
     if (nullptr == m_pDS2)
-      return false;
+      return GetResult::Error;
 
     if (idArtist == -1)
-      return false; // not in the database
+      return GetResult::NotFound; // not in the database
 
     std::string strSQL;
     if (fetchAll)
@@ -2156,11 +2173,11 @@ bool CMusicDatabase::GetArtist(int idArtist, CArtist& artist, bool fetchAll /* =
       strSQL = PrepareSQL("SELECT * FROM artistview WHERE artistview.idArtist = %i", idArtist);
 
     if (!m_pDS->query(strSQL))
-      return false;
+      return GetResult::Error;
     if (m_pDS->num_rows() == 0)
     {
       m_pDS->close();
-      return false;
+      return GetResult::NotFound;
     }
     std::string debugSQL = strSQL + " - ";
     int discographyOffset = artist_enumCount;
@@ -2212,44 +2229,49 @@ bool CMusicDatabase::GetArtist(int idArtist, CArtist& artist, bool fetchAll /* =
     auto duration = std::chrono::duration_cast<std::chrono::milliseconds>(end - start);
 
     CLog::LogF(LOGDEBUG, "{} - took {} ms", debugSQL, duration.count());
-    return true;
+    return GetResult::Ok;
   }
   catch (...)
   {
     CLog::LogF(LOGERROR, "({}) failed", idArtist);
   }
 
-  return false;
+  return GetResult::Error;
 }
 
 bool CMusicDatabase::GetArtistExists(int idArtist)
 {
+  return TryGetArtistExists(idArtist) == GetResult::Ok;
+}
+
+CMusicDatabase::GetResult CMusicDatabase::TryGetArtistExists(int idArtist)
+{
   try
   {
     if (nullptr == m_pDB)
-      return false;
+      return GetResult::Error;
     if (nullptr == m_pDS)
-      return false;
+      return GetResult::Error;
 
     std::string strSQL =
         PrepareSQL("SELECT 1 FROM artist WHERE artist.idArtist = %i LIMIT 1", idArtist);
 
     if (!m_pDS->query(strSQL))
-      return false;
+      return GetResult::Error;
     if (m_pDS->num_rows() == 0)
     {
       m_pDS->close();
-      return false;
+      return GetResult::NotFound;
     }
     m_pDS->close(); // cleanup recordset data
-    return true;
+    return GetResult::Ok;
   }
   catch (...)
   {
     CLog::LogF(LOGERROR, "({}) failed", idArtist);
   }
 
-  return false;
+  return GetResult::Error;
 }
 
 int CMusicDatabase::GetLastArtist() const
@@ -4658,7 +4680,8 @@ int CMusicDatabase::Cleanup(CGUIDialogProgress* progressDialog /*= nullptr*/)
   std::chrono::seconds duration;
   auto time = std::chrono::steady_clock::now();
   CLog::Log(LOGINFO, "Starting musicdatabase cleanup ...");
-  CServiceBroker::GetAnnouncementManager()->Announce(ANNOUNCEMENT::AudioLibrary, "OnCleanStarted");
+  CServiceBroker::GetAnnouncementManager()->Announce(
+      ANNOUNCEMENT::AudioLibraryEvent{ANNOUNCEMENT::EVENT::LIBRARY::CleanStarted{}});
 
   BeginTransaction();
   SetLibraryLastCleaned();
@@ -4799,7 +4822,8 @@ int CMusicDatabase::Cleanup(CGUIDialogProgress* progressDialog /*= nullptr*/)
   duration =
       std::chrono::duration_cast<std::chrono::seconds>(std::chrono::steady_clock::now() - time);
   CLog::Log(LOGINFO, "Cleaning musicdatabase done. Operation took {}s", duration.count());
-  CServiceBroker::GetAnnouncementManager()->Announce(ANNOUNCEMENT::AudioLibrary, "OnCleanFinished");
+  CServiceBroker::GetAnnouncementManager()->Announce(
+      ANNOUNCEMENT::AudioLibraryEvent{ANNOUNCEMENT::EVENT::LIBRARY::CleanFinished{}});
 
   if (!Compress(false))
   {
@@ -4811,7 +4835,8 @@ error:
   RollbackTransaction();
   // Recreate DELETE triggers on song_artist and album_artist
   CreateRemovedLinkTriggers();
-  CServiceBroker::GetAnnouncementManager()->Announce(ANNOUNCEMENT::AudioLibrary, "OnCleanFinished");
+  CServiceBroker::GetAnnouncementManager()->Announce(
+      ANNOUNCEMENT::AudioLibraryEvent{ANNOUNCEMENT::EVENT::LIBRARY::CleanFinished{}});
   return ret;
 }
 
@@ -8345,7 +8370,7 @@ std::string CMusicDatabase::GetIgnoreArticleSQL(const std::string& strField) con
     WHEN strArtist LIKE 'an ' OR strArtist LIKE 'an.' strArtist LIKE 'an_' ESCAPE '_'
     THEN SUBSTR(strArtist, 4)
   */
-  const CLangInfo::Tokens sortTokens = g_langInfo.GetSortTokens();
+  const auto& sortTokens = KODI::LANGUAGE::CLanguage::GetInstance().SortTokens();
   std::string sortclause;
   size_t tokenlength = 0;
   std::string strWhen;
@@ -9555,6 +9580,11 @@ std::string CMusicDatabase::GetArtistsLastModified() const
   return GetSingleValue("SELECT MAX(dateModified) FROM artist");
 }
 
+int CMusicDatabase::GetAlbumNamesCount() const
+{
+  return GetSingleValueInt("songview", "count(distinct strAlbum)");
+}
+
 unsigned int CMusicDatabase::GetRandomSongIDs(const Filter& filter,
                                               std::vector<std::pair<int, int>>& songIDs)
 {
@@ -10658,6 +10688,18 @@ int CMusicDatabase::GetArtistByName(const std::string& strArtist)
   return -1;
 }
 
+bool CMusicDatabase::GetArtistArtByName(const std::string& name, KODI::ART::Artwork& art)
+{
+  const int idArtist{GetArtistByName(name)};
+  return idArtist >= 0 && GetArtForItem(idArtist, MEDIA::TYPE::ARTIST, art);
+}
+
+std::string CMusicDatabase::GetArtistArtByName(const std::string& name, const std::string& artType)
+{
+  const int idArtist{GetArtistByName(name)};
+  return idArtist >= 0 ? GetArtForItem(idArtist, MEDIA::TYPE::ARTIST, artType) : std::string{};
+}
+
 int CMusicDatabase::GetArtistByMatch(const CArtist& artist)
 {
   std::string strSQL;
@@ -11664,38 +11706,55 @@ bool CMusicDatabase::SetScraper(int id,
   try
   {
     BeginTransaction();
-    // Fetch current info settings for item, 0 => default is used
-    if (content == ADDON::ContentType::ARTISTS)
-      strSQL = "SELECT idInfoSetting FROM artist WHERE idArtist = %i";
-    else
-      strSQL = "SELECT idInfoSetting FROM album WHERE idAlbum = %i";
-    strSQL = PrepareSQL(strSQL, id);
-    m_pDS->query(strSQL);
-    if (m_pDS->num_rows() > 0)
-      idSetting = m_pDS->fv("idInfoSetting").get_asInt();
-    m_pDS->close();
 
-    if (idSetting < 1)
-    { // Add new info setting
-      strSQL = "INSERT INTO infosetting (strScraperPath, strSettings) values ('%s','%s')";
-      strSQL = PrepareSQL(strSQL, scraper->ID().c_str(), scraper->GetPathSettings().c_str());
-      m_pDS->exec(strSQL);
-      idSetting = static_cast<int>(m_pDS->lastinsertid());
-
+    if (!scraper)
+    {
+      // Clear any specific settings (0 => default scraper used)
       if (content == ADDON::ContentType::ARTISTS)
         strSQL = "UPDATE artist SET idInfoSetting = %i WHERE idArtist = %i";
       else
         strSQL = "UPDATE album SET idInfoSetting = %i WHERE idAlbum = %i";
-      strSQL = PrepareSQL(strSQL, idSetting, id);
+      strSQL = PrepareSQL(strSQL, 0, id);
       m_pDS->exec(strSQL);
+
+      //Remove orphaned settings
+      CleanupInfoSettings();
     }
     else
-    { // Update info setting
-      strSQL = "UPDATE infosetting SET strScraperPath = '%s', strSettings = '%s' "
-               "WHERE idSetting = %i";
-      strSQL =
-          PrepareSQL(strSQL, scraper->ID().c_str(), scraper->GetPathSettings().c_str(), idSetting);
-      m_pDS->exec(strSQL);
+    {
+      // Fetch current info settings for item, 0 => default is used
+      if (content == ADDON::ContentType::ARTISTS)
+        strSQL = "SELECT idInfoSetting FROM artist WHERE idArtist = %i";
+      else
+        strSQL = "SELECT idInfoSetting FROM album WHERE idAlbum = %i";
+      strSQL = PrepareSQL(strSQL, id);
+      m_pDS->query(strSQL);
+      if (m_pDS->num_rows() > 0)
+        idSetting = m_pDS->fv("idInfoSetting").get_asInt();
+      m_pDS->close();
+
+      if (idSetting < 1)
+      { // Add new info setting
+        strSQL = "INSERT INTO infosetting (strScraperPath, strSettings) values ('%s','%s')";
+        strSQL = PrepareSQL(strSQL, scraper->ID().c_str(), scraper->GetPathSettings().c_str());
+        m_pDS->exec(strSQL);
+        idSetting = static_cast<int>(m_pDS->lastinsertid());
+
+        if (content == ADDON::ContentType::ARTISTS)
+          strSQL = "UPDATE artist SET idInfoSetting = %i WHERE idArtist = %i";
+        else
+          strSQL = "UPDATE album SET idInfoSetting = %i WHERE idAlbum = %i";
+        strSQL = PrepareSQL(strSQL, idSetting, id);
+        m_pDS->exec(strSQL);
+      }
+      else
+      { // Update info setting
+        strSQL = "UPDATE infosetting SET strScraperPath = '%s', strSettings = '%s' "
+                 "WHERE idSetting = %i";
+        strSQL = PrepareSQL(strSQL, scraper->ID().c_str(), scraper->GetPathSettings().c_str(),
+                            idSetting);
+        m_pDS->exec(strSQL);
+      }
     }
     CommitTransaction();
     return true;
@@ -12220,12 +12279,11 @@ void CMusicDatabase::ExportToXML(const CLibExportSettings& settings,
             strFolder, "kodi_musicdb" + CDateTime::GetCurrentDateTime().GetAsSaveString() + ".xml");
       xmlDoc.SaveFile(xmlFile);
 
-      CVariant data;
-      data["file"] = xmlFile;
+      ANNOUNCEMENT::EVENT::LIBRARY::Export exported{.file = xmlFile};
       if (iFailCount > 0)
-        data["failcount"] = iFailCount;
-      CServiceBroker::GetAnnouncementManager()->Announce(ANNOUNCEMENT::AudioLibrary, "OnExport",
-                                                         data);
+        exported.failCount = iFailCount;
+      CServiceBroker::GetAnnouncementManager()->Announce(
+          ANNOUNCEMENT::AudioLibraryEvent{std::move(exported)});
     }
   }
   catch (...)
@@ -13173,37 +13231,40 @@ bool CMusicDatabase::GetFilter(CDbUrl& musicUrl, Filter& filter, SortDescription
   std::string type = musicUrl.GetType();
   const CUrlOptions::UrlOptions& options = musicUrl.GetOptions();
 
+  const bool useOriginalDate{CServiceBroker::GetSettingsComponent()->GetSettings()->GetBool(
+      CSettings::SETTING_MUSICLIBRARY_USEORIGINALDATE)};
+
   // Check for playlist rules first, they may contain role criteria
   bool hasRoleRules = false;
 
   auto option = options.find("xsp");
   if (option != options.end())
   {
-    PLAYLIST::CSmartPlaylist xsp;
+    MEDIA::CLibraryQuery xsp;
     if (!xsp.LoadFromJson(option->second.asString()))
       return false;
 
-    std::set<std::string, std::less<>> playlists;
-    std::string xspWhere;
-    xspWhere = xsp.GetWhereClause(*this, playlists);
-    hasRoleRules = xsp.GetType() == MEDIA::CONTENT::ARTISTS &&
-                   xspWhere.find("song_artist.idRole = role.idRole") != std::string::npos;
-
-    // Check if the filter playlist matches the item type
-    // Allow for grouping name like "originalyears" and type "years"
-    if (xsp.GetType() == type ||
-        (xsp.GetGroup().find(type) != std::string::npos && !xsp.IsGroupMixed()))
+    // A playlist of video items has no rules for this database
+    const std::optional<MEDIA::TYPE> xspItemType{
+        MEDIA::LIBRARY_QUERY::ItemTypeIn(xsp.GetType(), MEDIA::MediaSection::MUSIC)};
+    if (xspItemType)
     {
-      filter.AppendWhere(xspWhere);
+      const std::optional<std::string> where =
+          xsp.GetWhereClause(*this, *xspItemType, useOriginalDate);
+      if (!where)
+      {
+        return false;
+      }
+      const std::string& xspWhere = *where;
+      hasRoleRules = xsp.GetType() == MEDIA::LIBRARY_QUERY::TYPE::ARTISTS &&
+                     xspWhere.find("song_artist.idRole = role.idRole") != std::string::npos;
 
-      if (xsp.GetLimit() > 0)
-        sorting.limitEnd = xsp.GetLimit();
-      if (xsp.GetOrder() != SortBy::NONE)
-        sorting.sortBy = xsp.GetOrder();
-      sorting.sortOrder = xsp.GetOrderAscending() ? SortOrder::ASCENDING : SortOrder::DESCENDING;
-      if (CServiceBroker::GetSettingsComponent()->GetSettings()->GetBool(
-              CSettings::SETTING_FILELISTS_IGNORETHEWHENSORTING))
-        sorting.sortAttributes = SortAttributeIgnoreArticle;
+      if (xsp.AppliesTo(MEDIA::MediaSection::MUSIC, type, false))
+      {
+        filter.AppendWhere(xspWhere);
+        xsp.ApplyOrder(sorting, CServiceBroker::GetSettingsComponent()->GetSettings()->GetBool(
+                                    CSettings::SETTING_FILELISTS_IGNORETHEWHENSORTING));
+      }
     }
   }
 
@@ -13767,15 +13828,22 @@ bool CMusicDatabase::GetFilter(CDbUrl& musicUrl, Filter& filter, SortDescription
   option = options.find("filter");
   if (option != options.end())
   {
-    PLAYLIST::CSmartPlaylist xspFilter;
+    MEDIA::CLibraryQuery xspFilter;
     if (!xspFilter.LoadFromJson(option->second.asString()))
       return false;
 
     // check if the filter playlist matches the item type
-    if (xspFilter.GetType() == type)
+    const std::optional<MEDIA::TYPE> filterItemType{
+        MEDIA::LIBRARY_QUERY::ItemTypeIn(xspFilter.GetType(), MEDIA::MediaSection::MUSIC)};
+    if (filterItemType && xspFilter.AppliesTo(MEDIA::MediaSection::MUSIC, type, true))
     {
-      std::set<std::string, std::less<>> playlists;
-      filter.AppendWhere(xspFilter.GetWhereClause(*this, playlists));
+      const std::optional<std::string> where =
+          xspFilter.GetWhereClause(*this, *filterItemType, useOriginalDate);
+      if (!where)
+      {
+        return false;
+      }
+      filter.AppendWhere(*where);
     }
     // remove the filter if it doesn't match the item type
     else

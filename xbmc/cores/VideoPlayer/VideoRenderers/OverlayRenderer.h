@@ -201,6 +201,10 @@ namespace OVERLAY {
 
     void CreateSubtitlesStyle();
 
+    //! \brief Set the picture rectangle on \p opts, so subtitles aligned inside the video are
+    //! placed inside the picture rather than in the coded bars.
+    void SetContentRect(KODI::SUBTITLES::STYLE::renderOpts& opts) const;
+
     void Release(std::vector<SElement>& list);
     void ReleaseCache();
     void ReleaseUnused();
@@ -255,6 +259,9 @@ namespace OVERLAY {
     KODI::SUBTITLES::HorizontalAlign m_subtitleHorizontalAlign{
         KODI::SUBTITLES::HorizontalAlign::CENTER};
     KODI::SUBTITLES::Align m_subtitleAlign{KODI::SUBTITLES::Align::BOTTOM_OUTSIDE};
+    //! \brief Measure alignment against the picture rather than the whole video.
+    bool m_subtitleAlignToContent{false};
+    bool m_subtitleKeepAuthoredPositions{false};
 
     std::shared_ptr<struct KODI::SUBTITLES::STYLE::style> m_overlayStyle;
     std::atomic<bool> m_isSettingsChanged{false};
@@ -262,5 +269,11 @@ namespace OVERLAY {
     // to detect arrival/disappearance transitions (image/SPU have no
     // per-frame change signal of their own, unlike libass detect_change).
     bool m_prevHadImageSpu{false};
+    // Whether last frame had libass output. detect_change cannot report an
+    // overlay that is no longer added at all, e.g. once subtitles are hidden.
+    bool m_prevHadLibassImages{false};
+    // The image/SPU overlays of the last prepared frame. A disc menu can drop some of its
+    // images and keep the others, which adds no new overlay.
+    std::vector<const CDVDOverlay*> m_prevImageSpu;
   };
 }

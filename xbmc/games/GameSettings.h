@@ -37,8 +37,21 @@ public:
   void SetShowOSDHelp(bool bShow);
   void ToggleGames();
   bool AutosaveEnabled();
+  bool ReplaceLabels();
   bool RewindEnabled();
   unsigned int MaxRewindTimeSec();
+  bool SyncPlaybackToDisplay();
+  double SyncToDisplayLimit();
+  bool RunaheadEnabled() const;
+  unsigned int RunaheadFrames() const;
+  /*!
+   * \brief Whether a game shown with a video filter goes out in HDR
+   *
+   * Only on a display that accepts HDR. The filter's output is brightened
+   * into the display's headroom, which wins back the light a CRT filter's
+   * scanlines and phosphor mask take away.
+   */
+  bool HdrWithVideoFilters() const;
   std::string GetRAUsername() const;
   std::string GetRAToken() const;
 
@@ -59,14 +72,6 @@ public:
    * which RetroAchievements requires.
    */
   void SetAchievementsHardcore(bool hardcore);
-
-  /*!
-   * \brief Whether hardcore mode is offered to the player
-   *
-   * RetroAchievements decide which clients may earn hardcore unlocks, so the
-   * setting stays hidden until they have approved Kodi.
-   */
-  bool AchievementsHardcoreOffered() const;
 
   /*!
    * \brief Whether achievements already earned can be triggered again
@@ -114,6 +119,7 @@ public:
 
   // Inherited from ISettingCallback
   void OnSettingAction(const std::shared_ptr<const CSetting>& setting) override;
+  bool OnSettingChanging(const std::shared_ptr<const CSetting>& setting) override;
   void OnSettingChanged(const std::shared_ptr<const CSetting>& setting) override;
 
 private:

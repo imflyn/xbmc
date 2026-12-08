@@ -18,7 +18,6 @@
 #include "filesystem/Directory.h"
 #include "filesystem/File.h"
 #include "filesystem/StackDirectory.h"
-#include "interfaces/AnnouncementManager.h"
 #include "media/MediaType.h"
 #include "network/NetworkFileItemClassify.h"
 #include "playlists/PlayListFileItemClassify.h"
@@ -40,7 +39,9 @@
 #include "utils/log.h"
 #include "video/VideoDatabase.h"
 #include "video/VideoFileItemClassify.h"
+#include "video/VideoInfoScanner.h"
 #include "video/VideoInfoTag.h"
+#include "video/VideoLibrary.h"
 
 #include <algorithm>
 #include <array>
@@ -52,7 +53,9 @@
 namespace KODI::VIDEO::UTILS
 {
 
-std::string FindTrailer(const CFileItem& item, KODI::REGEXP::RegExpCache* cache /* = nullptr */)
+std::string FindTrailer(const CFileItem& item,
+                        bool movieFolder,
+                        KODI::REGEXP::RegExpCache* cache /* = nullptr */)
 {
   std::string strFile2;
   std::string strFile = item.GetPath();
@@ -79,19 +82,23 @@ std::string FindTrailer(const CFileItem& item, KODI::REGEXP::RegExpCache* cache 
   if (URIUtils::IsBlurayPath(strFile))
     strFile = URIUtils::GetDiscFile(strFile);
 
+  // A disc folder rip's trailer is beside BDMV/VIDEO_TS, named after the movie as its subtitles
+  // are, which skips a folder of the disc's own (disc 1)
+  std::string discFile;
+  if (URIUtils::IsOpticalMediaFile(strFile))
+  {
+    discFile = strFile;
+    std::string folder;
+    std::string name;
+    CUtil::GetVideoBasePathAndFileName(strFile, folder, name);
+    // The disc file's extension stands in for the name's, so a name with dots keeps them all
+    strFile = URIUtils::AddFileToFolder(folder, name + URIUtils::GetExtension(strFile));
+  }
+
   // no local trailer available for these
   if (NETWORK::IsInternetStream(item) || URIUtils::IsUPnP(strFile) || item.IsLiveTV() ||
       item.IsPlugin() || item.IsDVD())
     return "";
-
-  std::string strDir = URIUtils::GetDirectory(strFile);
-  CFileItemList items;
-  XFILE::CDirectory::GetDirectory(
-      strDir, items, CServiceBroker::GetFileExtensionProvider().GetVideoExtensions(),
-      XFILE::DIR_FLAG_READ_CACHE | XFILE::DIR_FLAG_NO_FILE_INFO | XFILE::DIR_FLAG_NO_FILE_DIRS);
-  URIUtils::RemoveExtension(strFile);
-  strFile += "-trailer";
-  std::string strFile3 = URIUtils::AddFileToFolder(strDir, "movie-trailer");
 
   // Precompile our REs
   std::vector<std::shared_ptr<CRegExp>> matchRegExps;
@@ -106,31 +113,58 @@ std::string FindTrailer(const CFileItem& item, KODI::REGEXP::RegExpCache* cache 
       matchRegExps.push_back(r);
   }
 
-  std::string strTrailer;
-  for (int i = 0; i < items.Size(); i++)
+  // movie-trailer is no particular video's, so only a movie with a folder of its own has it
+  const bool hasMovieTrailer{movieFolder || !discFile.empty()};
+  const auto findTrailerFor = [&strFile2, &matchRegExps, hasMovieTrailer](std::string strFile)
   {
-    std::string strCandidate = items[i]->GetPath();
-    URIUtils::RemoveExtension(strCandidate);
-    if (StringUtils::EqualsNoCase(strCandidate, strFile) ||
-        StringUtils::EqualsNoCase(strCandidate, strFile2) ||
-        StringUtils::EqualsNoCase(strCandidate, strFile3))
+    std::string strDir = URIUtils::GetDirectory(strFile);
+    CFileItemList items;
+    XFILE::CDirectory::GetDirectory(
+        strDir, items, CServiceBroker::GetFileExtensionProvider().GetVideoExtensions(),
+        XFILE::DIR_FLAG_READ_CACHE | XFILE::DIR_FLAG_NO_FILE_INFO | XFILE::DIR_FLAG_NO_FILE_DIRS);
+    URIUtils::RemoveExtension(strFile);
+    strFile += "-trailer";
+    const std::string strFile3{hasMovieTrailer ? URIUtils::AddFileToFolder(strDir, "movie-trailer")
+                                               : ""};
+
+    std::string strTrailer;
+    for (int i = 0; i < items.Size(); i++)
     {
-      strTrailer = items[i]->GetPath();
-      break;
-    }
-    else
-    {
-      for (auto& expr : matchRegExps)
+      std::string strCandidate = items[i]->GetPath();
+      URIUtils::RemoveExtension(strCandidate);
+      // Not even through a trailer expression matching it
+      if (!hasMovieTrailer &&
+          StringUtils::EqualsNoCase(URIUtils::GetFileName(strCandidate), "movie-trailer"))
+        continue;
+      if (StringUtils::EqualsNoCase(strCandidate, strFile) ||
+          StringUtils::EqualsNoCase(strCandidate, strFile2) ||
+          StringUtils::EqualsNoCase(strCandidate, strFile3))
       {
-        if (expr->RegFind(strCandidate) != -1)
+        strTrailer = items[i]->GetPath();
+        break;
+      }
+      else
+      {
+        for (auto& expr : matchRegExps)
         {
-          strTrailer = items[i]->GetPath();
-          i = items.Size();
-          break;
+          if (expr->RegFind(strCandidate) != -1)
+          {
+            strTrailer = items[i]->GetPath();
+            i = items.Size();
+            break;
+          }
         }
       }
     }
-  }
+    return strTrailer;
+  };
+
+  std::string strTrailer{findTrailerFor(strFile)};
+
+  //! @todo Up to v21 a disc folder rip's trailer was looked for inside BDMV/VIDEO_TS, as
+  //! index-trailer or movie-trailer. Deprecate in v23.
+  if (strTrailer.empty() && !discFile.empty())
+    strTrailer = findTrailerFor(discFile);
 
   return strTrailer;
 }
@@ -362,19 +396,39 @@ std::optional<int> GetNextPartFromBookmark(const CBookmark& bookmark)
   return std::stoi(hRoot.ToElement()->GetText());
 }
 
-namespace
+std::string MakeNextPartPlayerState(int part, const std::string& playerState)
 {
-bool GetStackTimes(const std::string& path, std::vector<std::chrono::milliseconds>& times)
-{
-  CVideoDatabase db;
-  if (!db.Open())
-  {
-    CLog::LogF(LOGERROR, "Cannot open VideoDatabase");
-    return false;
-  }
-  return db.GetStackTimes(path, times);
+  CXBMCTinyXML2 xmlDoc;
+  auto* eRoot{xmlDoc.NewElement("nextpart")};
+  eRoot->SetText(part);
+  if (!playerState.empty())
+    eRoot->SetAttribute("state", playerState.c_str());
+  xmlDoc.InsertEndChild(eRoot);
+
+  tinyxml2::XMLPrinter printer(nullptr, true);
+  xmlDoc.Accept(&printer);
+  return printer.CStr();
 }
-} // namespace
+
+std::optional<std::string> GetNextPartPlayerStateFromBookmark(const CBookmark& bookmark)
+{
+  if (!bookmark.HasSavedPlayerState())
+    return std::nullopt;
+
+  CXBMCTinyXML2 xmlDoc;
+  if (!xmlDoc.Parse(bookmark.playerState))
+    return std::nullopt;
+
+  const auto* eRoot{xmlDoc.RootElement()};
+  if (!eRoot || !StringUtils::EqualsNoCase(eRoot->Value(), "nextpart"))
+    return std::nullopt;
+
+  const char* state{eRoot->Attribute("state")};
+  if (!state)
+    return std::nullopt;
+
+  return std::string{state};
+}
 
 std::optional<std::tuple<int64_t, unsigned int>> GetStackResumeOffsetAndPartNumber(
     const CFileItem& item)
@@ -386,12 +440,19 @@ std::optional<std::tuple<int64_t, unsigned int>> GetStackResumeOffsetAndPartNumb
     if (bookmark.IsPartWay())
     {
       if (std::optional<int> nextPart{GetNextPartFromBookmark(bookmark)}; nextPart)
-        return std::make_optional(std::make_tuple(0, *nextPart + 1));
+      {
+        // Resumes within the part (time relative to it) or from its start
+        const int64_t offset{GetNextPartPlayerStateFromBookmark(bookmark)
+                                 ? CUtil::ConvertSecsToMilliSecs(bookmark.timeInSeconds)
+                                 : 0};
+        return std::make_optional(
+            std::make_tuple(offset, static_cast<unsigned int>(*nextPart + 1)));
+      }
 
       int64_t offset{CUtil::ConvertSecsToMilliSecs(bookmark.timeInSeconds)};
       unsigned int partNumber{1};
       std::vector<std::chrono::milliseconds> times;
-      if (GetStackTimes(path, times))
+      if (LIBRARY::GetStackTimes(path, times))
       {
         // Look backwards through the parts to find the part we are in
         const auto index{std::ranges::distance(
@@ -416,8 +477,19 @@ int64_t GetStackPartResumeOffset(const CFileItem& item, unsigned int partNumber)
     const CBookmark bookmark{item.GetVideoInfoTag()->GetResumePoint()};
     if (bookmark.IsPartWay())
     {
+      // A next part bookmark names its part, and its time (if any) is relative to that part
+      if (const std::optional<int> nextPart{GetNextPartFromBookmark(bookmark)}; nextPart)
+      {
+        if (static_cast<unsigned int>(*nextPart + 1) != partNumber)
+          return 0;
+
+        return GetNextPartPlayerStateFromBookmark(bookmark)
+                   ? CUtil::ConvertSecsToMilliSecs(bookmark.timeInSeconds)
+                   : 0;
+      }
+
       std::vector<std::chrono::milliseconds> times;
-      if (GetStackTimes(path, times))
+      if (LIBRARY::GetStackTimes(path, times) && partNumber <= times.size())
       {
         offset = 0;
         const int64_t offsetToCheck{CUtil::ConvertSecsToMilliSecs(bookmark.timeInSeconds)};
@@ -446,7 +518,7 @@ int64_t GetStackPartStartOffset(const CFileItem& item, unsigned int partNumber)
     else
     {
       std::vector<std::chrono::milliseconds> times;
-      if (GetStackTimes(path, times) && partNumber <= times.size())
+      if (LIBRARY::GetStackTimes(path, times) && partNumber <= times.size())
         offset = times[partNumber - 2].count();
     }
   }
@@ -472,8 +544,20 @@ ResumeInformation GetItemResumeInformation(const CFileItem& item)
   if (item.GetCurrentResumeTimeAndPartNumber(startOffset, partNumber) && startOffset > 0)
   {
     ResumeInformation resumeInfo;
-    resumeInfo.startOffset = CUtil::ConvertSecsToMilliSecs(startOffset);
-    resumeInfo.partNumber = partNumber;
+    // Take a stack's part from its stack times (or next part bookmark) as the resume choice does
+    if (const auto stackResume{item.IsStack() ? GetStackResumeOffsetAndPartNumber(item)
+                                              : std::nullopt};
+        stackResume)
+    {
+      const auto& [offset, part] = *stackResume;
+      resumeInfo.startOffset = offset;
+      resumeInfo.partNumber = static_cast<int>(part);
+    }
+    else
+    {
+      resumeInfo.startOffset = CUtil::ConvertSecsToMilliSecs(startOffset);
+      resumeInfo.partNumber = partNumber;
+    }
     resumeInfo.isResumable = true;
     return resumeInfo;
   }
@@ -490,17 +574,16 @@ ResumeInformation GetItemResumeInformation(const CFileItem& item)
 
 std::shared_ptr<CFileItem> LoadVideoFilesFolderInfo(const CFileItem& folder)
 {
-  CVideoDatabase db;
-  if (!db.Open())
-  {
-    CLog::LogF(LOGERROR, "Cannot open VideoDatabase");
-    return {};
-  }
-
   CFileItemList items;
   XFILE::CDirectory::GetDirectory(folder.GetDynPath(), items, "", XFILE::DIR_FLAG_DEFAULTS);
 
-  db.GetPlayCounts(items.GetPath(), items);
+  if (!LIBRARY::WithDatabase(
+          [&items](CVideoDatabase& db)
+          {
+            db.GetPlayCounts(items.GetPath(), items);
+            return true;
+          }))
+    return {};
 
   std::shared_ptr<CFileItem> loadedItem{std::make_shared<CFileItem>(folder)};
   loadedItem->SetProperty("total", 0);
@@ -651,28 +734,14 @@ bool SaveDiscPlaylist(CFileItem& item)
   return true;
 }
 
-namespace
+bool FlagMainTitleToSave(CFileItem& item, const std::string& pathBeforePick)
 {
-void AnnounceFileChange(const std::string& file, const std::string& message, CVariant data)
-{
-  // As JSON-RPC hands out paths elsewhere, without credentials
-  data["file"] = CURL(file).GetWithoutUserDetails();
-  CServiceBroker::GetAnnouncementManager()->Announce(ANNOUNCEMENT::Files, message, data);
-}
-} // unnamed namespace
+  // An item already stored as a playlist keeps it, as the user may have chosen it
+  if (URIUtils::IsBlurayPath(pathBeforePick) || !URIUtils::IsBlurayPath(item.GetDynPath()) ||
+      !CanSaveDiscPlaylist(item))
+    return false;
 
-void AnnouncePlayCountChanged(const std::string& file, int playCount)
-{
-  CVariant data;
-  data["playcount"] = playCount;
-  AnnounceFileChange(file, "OnPlayCountChanged", data);
-}
-
-void AnnounceResumePointChanged(const std::string& file, const CBookmark& resumePoint)
-{
-  CVariant data;
-  data["resume"]["position"] = resumePoint.timeInSeconds;
-  data["resume"]["total"] = resumePoint.totalTimeInSeconds;
-  AnnounceFileChange(file, "OnResumePointChanged", data);
+  item.SetProperty(ITEM::PROPERTY::NEW_PLAYLIST_PATH, true);
+  return true;
 }
 } // namespace KODI::VIDEO::UTILS

@@ -16,10 +16,12 @@
 #include "cores/RetroPlayer/guibridge/GUIGameRenderManager.h"
 #include "cores/RetroPlayer/guibridge/GUIGameSettingsHandle.h"
 #include "dialogs/GUIDialogKaiToast.h"
-#include "dialogs/GUIDialogYesNo.h"
 #include "games/AchievementRuntime.h"
 #include "games/GameServices.h"
 #include "games/GameSettings.h"
+#include "games/GameUtils.h"
+#include "games/addons/GameClient.h"
+#include "games/addons/cheevos/GameClientCheevos.h"
 #include "games/dialogs/DialogGameDefines.h"
 #include "guilib/GUIMacros.h"
 #include "guilib/GUIMessage.h"
@@ -166,9 +168,6 @@ void CDialogGameAchievements::OnInitWindow()
   // Before the base class, which focuses the list and can't focus an empty one
   m_viewControl->SetCurrentView(DEFAULT_VIEW_LIST);
   RefreshList();
-
-  if (!gameSettings.AchievementsHardcoreOffered())
-    SET_CONTROL_HIDDEN(CONTROL_CHEEVOS_HARDCORE);
 
   CGUIDialog::OnInitWindow();
 }
@@ -321,8 +320,7 @@ void CDialogGameAchievements::RefreshList()
                    [](const AchievementInfo& lhs, const AchievementInfo& rhs)
                    { return lhs.earned && !rhs.earned; });
 
-  uint64_t totalPoints = 0;
-  uint64_t earnedPoints = 0;
+  size_t earnedCount = 0;
 
   for (const AchievementInfo& achievement : achievements)
   {
@@ -341,6 +339,12 @@ void CDialogGameAchievements::RefreshList()
 
     // "{0:d} pts"
     item->SetProperty(ACHIEVEMENT_POINTS, StringUtils::Format(Localize(35294), achievement.points));
+
+    // A corner shows only so many indicators, and the player can turn them off
+    if (std::ranges::any_of(state.challenges, [&achievement](const AchievementChallenge& challenge)
+                            { return challenge.id == achievement.id; }))
+      item->SetProperty(ACHIEVEMENT_ATTEMPTING, true);
+
     // Only set when true: a CVariant holding false stringifies to "false",
     // which String.IsEmpty() in the skin reads as present
     if (achievement.earned)
@@ -348,19 +352,23 @@ void CDialogGameAchievements::RefreshList()
     else if (achievement.type == AchievementType::MISSABLE)
       item->SetProperty(ACHIEVEMENT_MISSABLE, true);
 
+    if (achievement.earnedHardcore)
+      item->SetProperty(ACHIEVEMENT_HARDCORE, true);
+
     // Earned or not, so the player can see what beating the game took
     if (achievement.type == AchievementType::PROGRESSION)
       item->SetProperty(ACHIEVEMENT_PROGRESSION, true);
     else if (achievement.type == AchievementType::WIN)
       item->SetProperty(ACHIEVEMENT_WIN, true);
 
-    if (achievement.earned && achievement.unlockedDate.IsValid())
+    const CDateTime& unlockedDate =
+        achievement.earned ? achievement.unlockedDate : achievement.previouslyUnlockedDate;
+    if (unlockedDate.IsValid())
     {
       // "Unlocked {0:s}"
-      item->SetProperty(
-          ACHIEVEMENT_UNLOCKED_DATE,
-          StringUtils::Format(Localize(35289), achievement.unlockedDate.GetAsLocalizedDate(
-                                                   std::string{"MMM dd yyyy"})));
+      item->SetProperty(ACHIEVEMENT_UNLOCKED_DATE,
+                        StringUtils::Format(Localize(35289), unlockedDate.GetAsLocalizedDate(
+                                                                 std::string{"MMM dd yyyy"})));
     }
 
     if (achievement.rarity > 0.0f)
@@ -387,9 +395,8 @@ void CDialogGameAchievements::RefreshList()
                                      std::clamp(achievement.measuredPercent, 0.0f, 100.0f)))
                                : 0);
 
-    totalPoints += achievement.points;
     if (achievement.earned)
-      earnedPoints += achievement.points;
+      ++earnedCount;
 
     m_items->Add(std::move(item));
   }
@@ -416,12 +423,12 @@ void CDialogGameAchievements::RefreshList()
     m_viewControl->SetSelectedItem(std::clamp(selectedItem, 0, m_items->Size() - 1));
   }
 
-  // Progress weighted by point value, which is how RetroAchievements measures
-  // completion. Guard against a game whose achievements are all worth 0 points.
+  // Achievements earned over the set's achievements, as RetroAchievements counts
+  // completion
   std::string progress;
-  if (totalPoints > 0)
+  if (!achievements.empty())
   {
-    const int percent = static_cast<int>((earnedPoints * 100) / totalPoints);
+    const int percent = static_cast<int>((earnedCount * 100) / achievements.size());
 
     // "{0:d}% complete"
     progress = StringUtils::Format(Localize(35288), percent);
@@ -483,25 +490,15 @@ void CDialogGameAchievements::OnHardcoreToggled()
 
   const bool enabling = !gameSettings.GetAchievementsHardcore();
 
-  // Only turning it on is asked about, and only while a game is up: that is
-  // the case that costs the player the session they are in. The radio button
-  // takes its state from the setting, so a refusal here corrects it.
-  //
-  // "Hardcore mode", "Starting a hardcore session restarts the game...", "Continue?"
-  const auto appPlayer = CServiceBroker::GetAppComponents().GetComponent<CApplicationPlayer>();
-  if (enabling && appPlayer->IsPlayingGame() &&
-      !CGUIDialogYesNo::ShowAndGetInput(CVariant{35700},
-                                        CVariant{Localize(35702) + "[CR][CR]" + Localize(19194)}))
-  {
-    return;
-  }
-
+  // Turning it on during a game asks first, and the radio button takes its
+  // state from the setting, so a refusal leaves both as they were
   gameSettings.SetAchievementsHardcore(enabling);
   CServiceBroker::GetSettingsComponent()->GetSettings()->Save();
 
   // The whole OSD goes, not just this dialog: the player asked for the game to
   // restart, and leaving them on the menu they opened hides it. An emulator
   // that refused hardcore doesn't restart.
-  if (enabling && gameSettings.GetAchievementsHardcore())
+  const GameClientPtr gameClient = CGameUtils::GetPlayingGameClient();
+  if (enabling && gameClient && gameClient->Cheevos().IsHardcoreActive())
     CServiceBroker::GetGameRenderManager().RegisterGameSettingsDialog()->CloseOSD();
 }

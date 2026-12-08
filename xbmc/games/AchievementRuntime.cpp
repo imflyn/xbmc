@@ -58,6 +58,7 @@ void CAchievementRuntime::Clear()
   // selection would point the entries dialog at nothing
   m_leaderboards = LeaderboardState{};
   m_trackers.clear();
+  m_attempts.clear();
   m_selectedLeaderboard = 0;
 }
 
@@ -69,6 +70,7 @@ AchievementState CAchievementRuntime::GetState() const
 
 AchievementState CAchievementRuntime::MarkEarned(unsigned int achievementId,
                                                  const CDateTime& unlockedDate,
+                                                 bool hardcore,
                                                  bool& newlyEarned)
 {
   std::lock_guard<std::mutex> lock(m_mutex);
@@ -89,6 +91,14 @@ AchievementState CAchievementRuntime::MarkEarned(unsigned int achievementId,
         RecountUnlocked();
         newlyEarned = true;
       }
+      else if (hardcore && !info.earnedHardcore)
+      {
+        info.unlockedDate = unlockedDate;
+        newlyEarned = true;
+      }
+
+      if (hardcore)
+        info.earnedHardcore = true;
       break;
     }
   }
@@ -323,15 +333,22 @@ AchievementProgressIndicator CAchievementRuntime::GetProgressIndicator() const
   return best;
 }
 
-AchievementChallenge CAchievementRuntime::GetShownChallenge() const
+AchievementChallenge CAchievementRuntime::GetShownChallenge(unsigned int index /* = 0 */) const
 {
   std::lock_guard<std::mutex> lock(m_mutex);
 
-  const auto shown =
-      std::find_if(m_state.challenges.begin(), m_state.challenges.end(),
-                   [](const AchievementChallenge& challenge) { return !challenge.title.empty(); });
+  for (const AchievementChallenge& challenge : m_state.challenges)
+  {
+    if (challenge.title.empty())
+      continue;
 
-  return (shown != m_state.challenges.end()) ? *shown : AchievementChallenge{};
+    if (index == 0)
+      return challenge;
+
+    --index;
+  }
+
+  return {};
 }
 
 LeaderboardTracker CAchievementRuntime::GetShownLeaderboardTracker() const
@@ -366,10 +383,44 @@ void CAchievementRuntime::SetLeaderboardTracker(const LeaderboardTracker& tracke
     else if (it != m_trackers.end())
     {
       m_trackers.erase(it);
+
+      // A reset hides the trackers without ending the attempts
+      if (m_trackers.empty())
+        m_attempts.clear();
     }
   }
 
   NotifyIndicatorsChanged();
+}
+
+void CAchievementRuntime::SetLeaderboardAttempt(unsigned int leaderboardId,
+                                                const std::string& title,
+                                                bool running)
+{
+  {
+    std::lock_guard<std::mutex> lock(m_mutex);
+
+    auto it =
+        std::find_if(m_attempts.begin(), m_attempts.end(), [leaderboardId](const auto& attempt)
+                     { return attempt.first == leaderboardId; });
+
+    if (running && it == m_attempts.end())
+      m_attempts.emplace_back(leaderboardId, title);
+    else if (!running && it != m_attempts.end())
+      m_attempts.erase(it);
+  }
+
+  NotifyIndicatorsChanged();
+}
+
+std::vector<std::string> CAchievementRuntime::GetLeaderboardAttemptTitles() const
+{
+  std::lock_guard<std::mutex> lock(m_mutex);
+
+  std::vector<std::string> titles;
+  for (const auto& [id, title] : m_attempts)
+    titles.emplace_back(title);
+  return titles;
 }
 
 std::vector<LeaderboardTracker> CAchievementRuntime::GetLeaderboardTrackers() const

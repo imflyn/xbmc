@@ -85,13 +85,20 @@ bool CAESinkWasmAudioWorklet::Initialize(AEAudioFormat& format, std::string& dev
     return false;
   }
 
+  // ActiveAE resamples every other rate.
+  const unsigned int sampleRate = format.m_sampleRate == 44100 ? 44100 : 48000;
+
+  // Opened first, so that the channel count comes from the context that will play.
+  if (!CWasmAudioWorkletManager::GetInstance().OpenContext(sampleRate))
+    return false;
+
   const unsigned int maxOutputChannels =
       CWasmAudioWorkletManager::GetInstance().GetMaxOutputChannels();
   format.m_channelLayout =
       CAEChannelInfo(ResolveSinkLayout(format.m_channelLayout.Count(), maxOutputChannels));
   const unsigned int channels = format.m_channelLayout.Count();
 
-  if (!CWasmAudioWorkletManager::GetInstance().Initialize(channels, format.m_sampleRate))
+  if (!CWasmAudioWorkletManager::GetInstance().Initialize(channels))
     return false;
 
   device = "default";

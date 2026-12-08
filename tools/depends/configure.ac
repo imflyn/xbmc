@@ -45,7 +45,7 @@ AC_ARG_ENABLE([debug],
 AC_ARG_ENABLE([ccache],
   [AS_HELP_STRING([--disable-ccache],
   [disable ccache])],
-  [use_ccache=no],
+  [use_ccache=$enableval],
   [use_ccache=yes])
 
 AC_ARG_WITH([linker],
@@ -65,11 +65,6 @@ AC_ARG_WITH([platform],
   [target platform [auto]])],
   [use_platform=$withval],
   [use_platform=auto])
-
-AC_ARG_WITH([firmware],
-  [AS_HELP_STRING([--with-firmware],
-  [platform specific firmware []])],
-  [use_firmware=$withval])
 
 AC_ARG_WITH([tarballs],
   [AS_HELP_STRING([--with-tarballs],
@@ -103,12 +98,6 @@ AC_ARG_WITH([ndk-api],
   [specify ndk level (optional for android), default is 24.])],
   [use_ndk_api=$withval],
   [use_ndk_api=24])
-
-AC_ARG_ENABLE([gplv3],
-  [AS_HELP_STRING([--enable-gplv3],
-  [enable gplv3 components. default is yes])],
-  [use_gplv3=$enableval],
-  [use_gplv3=yes])
 
 AC_ARG_WITH([rendersystem],
   [AS_HELP_STRING([--with-rendersystem],
@@ -168,10 +157,8 @@ use_host=$host_alias
 use_build=$build_cpu-$build_vendor-$build_os
 use_buildcpu=$build_cpu
 
-cross_compiling="yes"
 if test "x$host" = "x$build"; then
   use_host=$build_cpu-$build_os
-  cross_compiling="no"
 fi
 
 deps_dir=$use_host-$build_type
@@ -235,11 +222,6 @@ else
   AC_PATH_PROG(SHA512SUM,sha512sum,"no")
   if test "x$SHA512SUM" = "xno" ; then
     AC_MSG_ERROR("Missing program: sha512sum")
-  fi
-
-  AC_PATH_PROG(SHA256SUM,sha256sum,"no")
-  if test "x$SHA256SUM" = "xno" ; then
-    AC_MSG_ERROR("Missing program: sha256sum")
   fi
 fi
 
@@ -625,7 +607,9 @@ fi
 
 case $build in
   *darwin*)
-    LDFLAGS=$(echo "$LDFLAGS" | sed "s|$platform_includes||")
+    if test -n "$platform_includes"; then
+      LDFLAGS=$(echo "$LDFLAGS" | sed "s|$platform_includes||")
+    fi
 esac
 
 if test "$ac_cv_search_iconv_open" != "none required"; then
@@ -810,7 +794,6 @@ AC_SUBST(use_build_toolchain)
 AC_SUBST(use_tarballs)
 AC_SUBST(target_platform)
 AC_SUBST(target_minver)
-AC_SUBST(use_firmware)
 AC_SUBST(cross_compiling)
 AC_SUBST(platform_asflags)
 AC_SUBST(platform_cflags)
@@ -829,7 +812,6 @@ AC_SUBST(build_os)
 AC_SUBST(has_zlib)
 AC_SUBST(link_iconv)
 AC_SUBST(need_libiconv)
-AC_SUBST(use_gplv3)
 AC_SUBST(use_ccache)
 AC_SUBST(host_includes)
 AC_SUBST(host_sysroot)
@@ -838,14 +820,15 @@ AC_SUBST(app_rendersystem)
 AC_SUBST(ffmpeg_options)
 
 [
-MESON_CC=""
-for argument in $CCACHE $CC; do
-  MESON_CC="${MESON_CC:+${MESON_CC}, }'$argument'"
+MESON_CC="${CCACHE:+'$CCACHE'}"
+for arg in $CC; do
+  MESON_CC="${MESON_CC:+${MESON_CC}, }'$arg'"
 done
 MESON_CC="[$MESON_CC]"
-MESON_CXX=""
-for argument in $CCACHE $CXX; do
-  MESON_CXX="${MESON_CXX:+${MESON_CXX}, }'$argument'"
+
+MESON_CXX="${CCACHE:+'$CCACHE'}"
+for arg in $CXX; do
+  MESON_CXX="${MESON_CXX:+${MESON_CXX}, }'$arg'"
 done
 MESON_CXX="[$MESON_CXX]"
 

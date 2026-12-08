@@ -24,7 +24,7 @@
 #include "input/WindowTranslator.h"
 #include "input/actions/ActionTranslator.h"
 #include "interfaces/AnnouncementManager.h"
-#include "playlists/SmartPlayList.h"
+#include "media/LibraryQuery.h"
 #include "settings/AdvancedSettings.h"
 #include "settings/SettingsComponent.h"
 #include "utils/StringUtils.h"
@@ -65,31 +65,32 @@ void CJSONRPC::Initialize()
   CJSONServiceDescription::AddEnum("List.Filter.Operators", smartplaylistList);
 
   smartplaylistList.clear();
-  PLAYLIST::CSmartPlaylist::GetAvailableFields("movies", smartplaylistList);
+  MEDIA::CLibraryQuery::GetAvailableFields(MEDIA::LIBRARY_QUERY::TYPE::MOVIES, smartplaylistList);
   CJSONServiceDescription::AddEnum("List.Filter.Fields.Movies", smartplaylistList);
 
   smartplaylistList.clear();
-  PLAYLIST::CSmartPlaylist::GetAvailableFields("tvshows", smartplaylistList);
+  MEDIA::CLibraryQuery::GetAvailableFields(MEDIA::LIBRARY_QUERY::TYPE::TV_SHOWS, smartplaylistList);
   CJSONServiceDescription::AddEnum("List.Filter.Fields.TVShows", smartplaylistList);
 
   smartplaylistList.clear();
-  PLAYLIST::CSmartPlaylist::GetAvailableFields("episodes", smartplaylistList);
+  MEDIA::CLibraryQuery::GetAvailableFields(MEDIA::LIBRARY_QUERY::TYPE::EPISODES, smartplaylistList);
   CJSONServiceDescription::AddEnum("List.Filter.Fields.Episodes", smartplaylistList);
 
   smartplaylistList.clear();
-  PLAYLIST::CSmartPlaylist::GetAvailableFields("musicvideos", smartplaylistList);
+  MEDIA::CLibraryQuery::GetAvailableFields(MEDIA::LIBRARY_QUERY::TYPE::MUSIC_VIDEOS,
+                                           smartplaylistList);
   CJSONServiceDescription::AddEnum("List.Filter.Fields.MusicVideos", smartplaylistList);
 
   smartplaylistList.clear();
-  PLAYLIST::CSmartPlaylist::GetAvailableFields("artists", smartplaylistList);
+  MEDIA::CLibraryQuery::GetAvailableFields(MEDIA::LIBRARY_QUERY::TYPE::ARTISTS, smartplaylistList);
   CJSONServiceDescription::AddEnum("List.Filter.Fields.Artists", smartplaylistList);
 
   smartplaylistList.clear();
-  PLAYLIST::CSmartPlaylist::GetAvailableFields("albums", smartplaylistList);
+  MEDIA::CLibraryQuery::GetAvailableFields(MEDIA::LIBRARY_QUERY::TYPE::ALBUMS, smartplaylistList);
   CJSONServiceDescription::AddEnum("List.Filter.Fields.Albums", smartplaylistList);
 
   smartplaylistList.clear();
-  PLAYLIST::CSmartPlaylist::GetAvailableFields("songs", smartplaylistList);
+  MEDIA::CLibraryQuery::GetAvailableFields(MEDIA::LIBRARY_QUERY::TYPE::SONGS, smartplaylistList);
   CJSONServiceDescription::AddEnum("List.Filter.Fields.Songs", smartplaylistList);
 
   smartplaylistList.clear();
@@ -124,14 +125,17 @@ void CJSONRPC::Cleanup()
   m_initialized = false;
 }
 
-JSONRPC_STATUS CJSONRPC::Introspect(const std::string &method, ITransportLayer *transport, IClient *client, const CVariant& parameterObject, CVariant &result)
+JSONRPC_STATUS CJSONRPC::Introspect(ITransportLayer* transport,
+                                    IClient* client,
+                                    const CVariant& parameterObject,
+                                    CVariant& result)
 {
   return CJSONServiceDescription::Print(result, transport, client,
     parameterObject["getdescriptions"].asBoolean(), parameterObject["getmetadata"].asBoolean(), parameterObject["filterbytransport"].asBoolean(),
     parameterObject["filter"]["id"].asString(), parameterObject["filter"]["type"].asString(), parameterObject["filter"]["getreferences"].asBoolean());
 }
 
-JSONRPC_STATUS CJSONRPC::Version(const std::string &method, ITransportLayer *transport, IClient *client, const CVariant& parameterObject, CVariant &result)
+JSONRPC_STATUS CJSONRPC::Version(const CVariant& parameterObject, CVariant& result)
 {
   result["version"]["major"] = 0;
   result["version"]["minor"] = 0;
@@ -152,7 +156,10 @@ JSONRPC_STATUS CJSONRPC::Version(const std::string &method, ITransportLayer *tra
   return OK;
 }
 
-JSONRPC_STATUS CJSONRPC::Permission(const std::string &method, ITransportLayer *transport, IClient *client, const CVariant& parameterObject, CVariant &result)
+JSONRPC_STATUS CJSONRPC::Permission(ITransportLayer* transport,
+                                    IClient* client,
+                                    const CVariant& parameterObject,
+                                    CVariant& result)
 {
   int flags = client->GetPermissionFlags();
 
@@ -162,14 +169,17 @@ JSONRPC_STATUS CJSONRPC::Permission(const std::string &method, ITransportLayer *
   return OK;
 }
 
-JSONRPC_STATUS CJSONRPC::Ping(const std::string &method, ITransportLayer *transport, IClient *client, const CVariant& parameterObject, CVariant &result)
+JSONRPC_STATUS CJSONRPC::Ping(const CVariant& parameterObject, CVariant& result)
 {
   CVariant temp = "pong";
   result.swap(temp);
   return OK;
 }
 
-JSONRPC_STATUS CJSONRPC::GetConfiguration(const std::string &method, ITransportLayer *transport, IClient *client, const CVariant& parameterObject, CVariant &result)
+JSONRPC_STATUS CJSONRPC::GetConfiguration(ITransportLayer* transport,
+                                          IClient* client,
+                                          const CVariant& parameterObject,
+                                          CVariant& result)
 {
   int flags = client->GetAnnouncementFlags();
 
@@ -179,7 +189,10 @@ JSONRPC_STATUS CJSONRPC::GetConfiguration(const std::string &method, ITransportL
   return OK;
 }
 
-JSONRPC_STATUS CJSONRPC::SetConfiguration(const std::string &method, ITransportLayer *transport, IClient *client, const CVariant& parameterObject, CVariant &result)
+JSONRPC_STATUS CJSONRPC::SetConfiguration(ITransportLayer* transport,
+                                          IClient* client,
+                                          const CVariant& parameterObject,
+                                          CVariant& result)
 {
   int flags = 0;
   const int oldFlags = client->GetAnnouncementFlags();
@@ -202,22 +215,14 @@ JSONRPC_STATUS CJSONRPC::SetConfiguration(const std::string &method, ITransportL
   if (!client->SetAnnouncementFlags(flags))
     return BadPermission;
 
-  return GetConfiguration(method, transport, client, parameterObject, result);
+  return GetConfiguration(transport, client, parameterObject, result);
 }
 
-JSONRPC_STATUS CJSONRPC::NotifyAll(const std::string &method, ITransportLayer *transport, IClient *client, const CVariant& parameterObject, CVariant &result)
+JSONRPC_STATUS CJSONRPC::NotifyAll(const CVariant& parameterObject, CVariant& result)
 {
-  if (parameterObject["data"].isNull())
-    CServiceBroker::GetAnnouncementManager()->Announce(ANNOUNCEMENT::Other,
-                                                       parameterObject["sender"].asString(),
-                                                       parameterObject["message"].asString());
-  else
-  {
-    CVariant data = parameterObject["data"];
-    CServiceBroker::GetAnnouncementManager()->Announce(ANNOUNCEMENT::Other,
-                                                       parameterObject["sender"].asString(),
-                                                       parameterObject["message"].asString(), data);
-  }
+  CServiceBroker::GetAnnouncementManager()->Announce(
+      ANNOUNCEMENT::OtherEvent{parameterObject["sender"].asString(),
+                               parameterObject["message"].asString(), parameterObject["data"]});
 
   return ACK;
 }
@@ -287,7 +292,7 @@ bool CJSONRPC::HandleMethodCall(const CVariant& request, CVariant& response, ITr
     CVariant params;
 
     if ((errorCode = CJSONServiceDescription::CheckCall(methodName.c_str(), request["params"], transport, client, isNotification, method, params)) == OK)
-      errorCode = method(methodName, transport, client, params, result);
+      errorCode = method(transport, client, params, result);
     else
       result = params;
   }
@@ -331,11 +336,36 @@ inline void CJSONRPC::BuildResponse(const CVariant& request, JSONRPC_STATUS code
 
       response["error"]["code"] = status->status;
       response["error"]["message"] = status->message;
-      if (status->hasData && !result.isNull())
+      if (result["reason"].isString() || (status->hasData && !result.isNull()))
         response["error"]["data"] = result;
       break;
     }
   }
+}
+
+JSONRPC_STATUS JSONRPC::Fail(CVariant& result, JSONRPC_STATUS status, Reason reason)
+{
+  result = CVariant(CVariant::VariantTypeObject);
+  result["reason"] = ReasonToDescription(reason).name;
+  return status;
+}
+
+JSONRPC_STATUS JSONRPC::Fail(CVariant& result,
+                             JSONRPC_STATUS status,
+                             Reason reason,
+                             const CVariant& target)
+{
+  Fail(result, status, reason);
+  if (!target.isNull())
+    result["target"] = target;
+  return status;
+}
+
+CVariant JSONRPC::Target(const std::string& key, const CVariant& value)
+{
+  CVariant target(CVariant::VariantTypeObject);
+  target[key] = value;
+  return target;
 }
 
 void CJSONRPCUtils::NotifyItemUpdated()

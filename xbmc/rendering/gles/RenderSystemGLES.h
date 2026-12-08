@@ -15,8 +15,8 @@
 #include "utils/GLBufferObject.h"
 #include "utils/Map.h"
 
+#include <array>
 #include <cstddef>
-#include <map>
 #include <vector>
 
 #include <fmt/format.h>
@@ -42,6 +42,8 @@ enum class ShaderMethodGLES
   SM_TEXTURE_RGBA_BOB,
   SM_TEXTURE_RGBA_BOB_OES,
   SM_TEXTURE_NOALPHA,
+  SM_FONTS_RGBA,
+  SM_FONTS_RGBA_SHADER_CLIP,
   SM_MAX
 };
 
@@ -79,6 +81,8 @@ private:
       {ShaderMethodGLES::SM_TEXTURE_RGBA_BOB, "texture rgba bob"},
       {ShaderMethodGLES::SM_TEXTURE_RGBA_BOB_OES, "texture rgba bob OES"},
       {ShaderMethodGLES::SM_TEXTURE_NOALPHA, "texture no alpha"},
+      {ShaderMethodGLES::SM_FONTS_RGBA, "fonts rgba"},
+      {ShaderMethodGLES::SM_FONTS_RGBA_SHADER_CLIP, "fonts rgba with vertex shader based clipping"},
   });
 
   static_assert(static_cast<size_t>(ShaderMethodGLES::SM_MAX) == ShaderMethodGLESMap.size(),
@@ -185,7 +189,13 @@ protected:
 
   std::string m_RenderExtensions;
 
-  std::map<ShaderMethodGLES, std::unique_ptr<CGLESShader>> m_pShader;
+  std::unique_ptr<CGLESShader>& Shader(ShaderMethodGLES method)
+  {
+    return m_pShader[static_cast<std::size_t>(method)];
+  }
+
+  std::array<std::unique_ptr<CGLESShader>, static_cast<std::size_t>(ShaderMethodGLES::SM_MAX)>
+      m_pShader;
   ShaderMethodGLES m_method = ShaderMethodGLES::SM_DEFAULT;
 
   GLint      m_viewPort[4];

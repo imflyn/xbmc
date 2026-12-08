@@ -260,10 +260,21 @@ void CLinuxRendererGLES::AddVideoPicture(const VideoPicture &picture, int index)
   buf.hasDisplayMetadata = picture.hasDisplayMetadata;
   buf.displayMetadata = picture.displayMetadata;
   buf.lightMetadata = picture.lightMetadata;
-  if (picture.hasLightMetadata && picture.lightMetadata.MaxCLL)
-  {
-    buf.hasLightMetadata = picture.hasLightMetadata;
-  }
+  buf.hasLightMetadata = picture.hasLightMetadata && picture.lightMetadata.MaxCLL;
+}
+
+bool CLinuxRendererGLES::SupportsLiveHDRMetadata() const
+{
+  return CServiceBroker::GetWinSystem()->SupportsLiveHDRMetadata();
+}
+
+bool CLinuxRendererGLES::UpdateLightMetadata(const VideoPicture& picture)
+{
+  // nothing to push unless the window system applies the metadata live
+  if (!m_passthroughHDR || !SupportsLiveHDRMetadata())
+    return true;
+
+  return CServiceBroker::GetWinSystem()->RefreshHDRLightMetadata(&picture);
 }
 
 void CLinuxRendererGLES::ReleaseBuffer(int idx)
@@ -517,6 +528,13 @@ void CLinuxRendererGLES::RenderUpdate(int index, int index2, bool clear, unsigne
     return;
   }
 
+  if (const bool fullRange = !CServiceBroker::GetWinSystem()->UseLimitedColor();
+      fullRange != m_fullRange)
+  {
+    m_fullRange = fullRange;
+    m_reloadShaders = true;
+  }
+
   // if its first pass, just init textures and return
   if (ValidateRenderTarget())
   {
@@ -590,6 +608,13 @@ void CLinuxRendererGLES::RenderUpdateVideo(bool clear, unsigned int flags, unsig
 {
   if (!m_bConfigured)
     return;
+
+  if (const bool fullRange = !CServiceBroker::GetWinSystem()->UseLimitedColor();
+      fullRange != m_fullRange)
+  {
+    m_fullRange = fullRange;
+    m_reloadShaders = true;
+  }
 
   if (IsGuiLayer())
     return;
@@ -1179,7 +1204,7 @@ void CLinuxRendererGLES::RenderSinglePass(int index, int field)
   VerifyGLState();
 
   Shaders::GLES::BaseYUV2RGBGLSLShader* pYUVShader;
-  if (field != FIELD_FULL)
+  if (field != FIELD_FULL && m_pYUVBobShader)
   {
     pYUVShader = m_pYUVBobShader;
   }

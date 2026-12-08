@@ -113,6 +113,7 @@ void CRenderManager::SetVideoSettings(const CVideoSettings& settings)
 
 bool CRenderManager::Configure(const VideoPicture& picture, float fps, unsigned int orientation, int buffers)
 {
+  bool sizeOnly = false;
 
   // check if something has changed
   {
@@ -121,9 +122,46 @@ bool CRenderManager::Configure(const VideoPicture& picture, float fps, unsigned 
     if (!m_bRenderGUI)
       return true;
 
-    if (m_pRenderer != nullptr && m_picture.IsSameParams(picture) && m_orientation == orientation &&
-        m_NumberBuffers == buffers && !m_pRenderer->ConfigChanged(picture))
+    const bool liveHDRMetadata = m_pRenderer != nullptr && m_pRenderer->SupportsLiveHDRMetadata();
+
+    if (m_pRenderer != nullptr && m_picture.IsSameParams(picture, liveHDRMetadata) &&
+        m_orientation == orientation && m_NumberBuffers == buffers &&
+        !m_pRenderer->ConfigChanged(picture))
     {
+      // HDR light metadata is deliberately not part of IsSameParams(): a change must never
+      // force a reconfigure, but the renderer may push it live.
+      if (liveHDRMetadata && (!m_picture.CompareLightMetadata(picture) ||
+                              !m_picture.CompareDisplayMetadata(picture, false)))
+      {
+        if (m_picture.hasDisplayMetadata && picture.hasDisplayMetadata)
+        {
+          CLog::Log(LOGDEBUG,
+                    "CRenderManager::Configure - HDR mastering metadata changed: "
+                    "lum min {:.4f} -> {:.4f}, max {:.1f} -> {:.1f}, "
+                    "wp x {:.4f} -> {:.4f}, y {:.4f} -> {:.4f}",
+                    av_q2d(m_picture.displayMetadata.min_luminance),
+                    av_q2d(picture.displayMetadata.min_luminance),
+                    av_q2d(m_picture.displayMetadata.max_luminance),
+                    av_q2d(picture.displayMetadata.max_luminance),
+                    av_q2d(m_picture.displayMetadata.white_point[0]),
+                    av_q2d(picture.displayMetadata.white_point[0]),
+                    av_q2d(m_picture.displayMetadata.white_point[1]),
+                    av_q2d(picture.displayMetadata.white_point[1]));
+        }
+
+        if (m_picture.hasLightMetadata && picture.hasLightMetadata)
+        {
+          CLog::Log(LOGDEBUG, "CRenderManager::Configure - HDR MaxCLL {} -> {}, MaxFALL {} -> {}",
+                    m_picture.lightMetadata.MaxCLL, picture.lightMetadata.MaxCLL,
+                    m_picture.lightMetadata.MaxFALL, picture.lightMetadata.MaxFALL);
+        }
+
+        // only remember the new metadata once it has been applied, so that a failed live update
+        // is retried with the next picture
+        if (m_pRenderer->UpdateLightMetadata(picture))
+          m_picture.SetParams(picture);
+      }
+
       if (m_fps != fps)
       {
         CLog::Log(LOGDEBUG, "CRenderManager::Configure - framerate changed from {:4.2f} to {:4.2f}",
@@ -138,6 +176,10 @@ bool CRenderManager::Configure(const VideoPicture& picture, float fps, unsigned 
       }
       return true;
     }
+
+    sizeOnly = m_pRenderer != nullptr && m_picture.IsSameParamsExceptSize(picture) &&
+               m_orientation == orientation && m_NumberBuffers == buffers && m_fps == fps &&
+               !m_pRenderer->ConfigChanged(picture);
   }
 
   CLog::Log(LOGDEBUG,
@@ -175,6 +217,7 @@ bool CRenderManager::Configure(const VideoPicture& picture, float fps, unsigned 
     m_dvdClock.SetVsyncAdjust(0);
     m_pConfigPicture = std::make_unique<VideoPicture>();
     m_pConfigPicture->CopyRef(picture);
+    m_configSizeOnly = sizeOnly;
 
     std::unique_lock lock2(m_presentlock);
     m_presentstep = PRESENT_READY;
@@ -202,8 +245,14 @@ bool CRenderManager::Configure()
   std::unique_lock lock2(m_presentlock);
   std::unique_lock lock3(m_datalock);
 
-  if (m_pRenderer)
+  const bool keepRenderer =
+      m_configSizeOnly && m_pRenderer && m_pRenderer->ChangePictureSize(*m_pConfigPicture);
+
+  if (keepRenderer)
+    CLog::Log(LOGDEBUG, "CRenderManager::Configure - renderer kept for the new picture size");
+  else if (m_pRenderer)
   {
+    m_pRenderer->PrepareForReconfigure();
     DeleteRenderer();
   }
 
@@ -215,7 +264,7 @@ bool CRenderManager::Configure()
   }
 
   m_pRenderer->SetVideoSettings(m_playerPort->GetVideoSettings());
-  bool result = m_pRenderer->Configure(*m_pConfigPicture, m_fps, m_orientation);
+  bool result = keepRenderer || m_pRenderer->Configure(*m_pConfigPicture, m_fps, m_orientation);
   if (result)
   {
     CRenderInfo info = m_pRenderer->GetRenderInfo();
@@ -247,7 +296,9 @@ bool CRenderManager::Configure()
       m_free.push_back(i);
 
     m_bRenderGUI = true;
-    m_bTriggerUpdateResolution = true;
+    // A display mode is chosen by size too, and another size alone is no reason to change it
+    if (!keepRenderer)
+      m_bTriggerUpdateResolution = true;
     m_presentstep = PRESENT_IDLE;
     m_presentpts = DVD_NOPTS_VALUE;
     m_lateframes = -1;
@@ -257,6 +308,7 @@ bool CRenderManager::Configure()
     m_clockSync.Reset();
     m_dvdClock.SetVsyncAdjust(0);
     m_overlays.Reset();
+    OVERLAY::MarkDirty();
     m_overlays.SetStereoMode(m_picture.stereoMode);
 
     m_renderState = STATE_CONFIGURED;
@@ -540,6 +592,15 @@ void CRenderManager::DeleteRenderer()
   }
 }
 
+bool CRenderManager::CompositeVideoCapture(KODI::RENDERING::CAPTURE::CaptureResult& result)
+{
+  std::unique_lock lock(m_statelock);
+  if (m_renderState != STATE_CONFIGURED || !m_pRenderer)
+    return true;
+
+  return m_pRenderer->CompositeVideoCapture(result);
+}
+
 void CRenderManager::ServiceVideoCaptures()
 {
   using namespace KODI::RENDERING::CAPTURE;
@@ -651,6 +712,8 @@ void CRenderManager::Render(bool clear, DWORD flags, DWORD alpha, bool gui)
   {
     SPresent& m = m_Queue[m_presentsource];
 
+    m_pRenderer->SetFrameContentRect(m.contentRect);
+
     if( m.presentmethod == PRESENT_METHOD_BOB )
       PresentFields(clear, flags, alpha);
     else if( m.presentmethod == PRESENT_METHOD_BLEND )
@@ -696,7 +759,7 @@ void CRenderManager::Render(bool clear, DWORD flags, DWORD alpha, bool gui)
       {
         DEBUG_INFO_PLAYER info;
 
-        m_playerPort->GetDebugInfo(info.audio, info.video, info.player);
+        m_playerPort->GetDebugInfo(info);
 
         double refreshrate, clockspeed;
         int missedvblanks;
@@ -952,6 +1015,7 @@ bool CRenderManager::AddVideoPicture(const VideoPicture& picture, volatile std::
   m.presentfield = displayField;
   m.presentmethod = presentmethod;
   m.pts = picture.pts;
+  m.contentRect = picture.contentRect;
   m.embedEpoch = m_embedEpoch;
   m.embedSequence = ++m_embedSequence;
   m_queued.push_back(m_free.front());

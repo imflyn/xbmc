@@ -655,6 +655,20 @@ bool CProcessInfo::IsRealtimeStream()
   return m_realTimeStream;
 }
 
+void CProcessInfo::SetRealtimeAudioPassthrough(bool allowed)
+{
+  std::unique_lock lock(m_stateSection);
+
+  m_realtimeAudioPassthrough = allowed;
+}
+
+bool CProcessInfo::IsRealtimeAudioPassthroughAllowed()
+{
+  std::unique_lock lock(m_stateSection);
+
+  return m_realtimeAudioPassthrough;
+}
+
 void CProcessInfo::SetStateStreaming(bool isStreaming)
 {
   std::unique_lock lock(m_stateSection);
@@ -758,7 +772,8 @@ bool CProcessInfo::IsTempoAllowed(float tempo)
   // range; the standalone application's narrower UI policy stays unchanged.
   if (CEnvironment::getenv("GOFUSE_KODI_EMBEDDED") == "1")
     return tempo >= 0.5f && tempo <= 4.0f;
-  if (tempo > MinTempoPlatform() &&
+  if ((tempo > MinTempoPlatform() ||
+       tempo > CServiceBroker::GetSettingsComponent()->GetAdvancedSettings()->m_minTempo - 0.05f) &&
       (tempo < MaxTempoPlatform() ||
        tempo < CServiceBroker::GetSettingsComponent()->GetAdvancedSettings()->m_maxTempo + 0.05f))
     return true;

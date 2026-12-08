@@ -126,6 +126,7 @@
 							<param name="id" value="1111" />
 							<param name="label" value="$LOCALIZE[35249]" />
 							<param name="icon" value="osd/fullscreen/buttons/saves.png" />
+							<visible>RetroPlayer.SupportsSavestates</visible>
 							<onclick>ActivateWindow(InGameSaves)</onclick>
 						</include>
 						<include content="GameOSDMenuButton">
@@ -188,6 +189,20 @@
 						</include>
 					</control>
 				</control>
+			</control>
+			<control type="list" id="1200">
+				<description>Battery of each agent's controller</description>
+				<left>40</left>
+				<top>40</top>
+				<width>180</width>
+				<height>1000</height>
+				<orientation>vertical</orientation>
+				<itemlayout width="180" height="70">
+					<include>GameAgentBatteryLayout</include>
+				</itemlayout>
+				<focusedlayout width="180" height="70">
+					<include>GameAgentBatteryLayout</include>
+				</focusedlayout>
 			</control>
 		</control>
 	</controls>

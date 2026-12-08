@@ -23,6 +23,8 @@
 #include "addons/PluginSource.h"
 #include "addons/addoninfo/AddonType.h"
 #include "application/Application.h"
+#include "filesystem/SourcesDirectory.h"
+#include "media/LibraryQuery.h"
 #include "media/MediaSection.h"
 #include "messaging/ApplicationMessenger.h"
 #include "network/NetworkFileItemClassify.h"
@@ -35,6 +37,7 @@
 #include "dialogs/GUIDialogMediaFilter.h"
 #include "dialogs/GUIDialogProgress.h"
 #include "dialogs/GUIDialogSmartPlaylistEditor.h"
+#include "filesystem/Directory.h"
 #include "filesystem/FileDirectoryFactory.h"
 #include "filesystem/MultiPathDirectory.h"
 #include "filesystem/PluginDirectory.h"
@@ -70,6 +73,7 @@
 #include "utils/StringUtils.h"
 #include "utils/URIUtils.h"
 #include "utils/Variant.h"
+#include "utils/XBMCTinyXML.h"
 #include "utils/log.h"
 #include "view/GUIViewState.h"
 
@@ -82,19 +86,17 @@
 
 #define CONTROL_LABELFILES          12
 
-#define PROPERTY_PATH_DB            "path.db"
-#define PROPERTY_SORT_ORDER         "sort.order"
-#define PROPERTY_SORT_ASCENDING     "sort.ascending"
-
 #define PLUGIN_REFRESH_DELAY 200
 
 using namespace ADDON;
 using namespace KODI;
 using namespace KODI::MESSAGING;
+using KODI::MEDIA::MediaSection;
 using namespace std::chrono_literals;
 
-CGUIMediaWindow::CGUIMediaWindow(int id, const char *xmlFile)
-    : CGUIWindow(id, xmlFile)
+CGUIMediaWindow::CGUIMediaWindow(int id, const char* xmlFile)
+  : CGUIWindow(id, xmlFile),
+    m_filter(std::make_unique<MEDIA::CLibraryQuery>())
 {
   m_loadType = KEEP_IN_MEMORY;
   m_vecItems = new CFileItemList;
@@ -156,10 +158,13 @@ void CGUIMediaWindow::OnWindowUnload()
 CFileItemPtr CGUIMediaWindow::GetCurrentListItem(int offset)
 {
   int item = m_viewControl.GetSelectedItem();
-  if (!m_vecItems->Size() || item < 0)
+  // read once, add-on threads get here while the list is cleared and refilled
+  const int size = m_vecItems->Size();
+  if (!size || item < 0)
     return CFileItemPtr();
-  item = (item + offset) % m_vecItems->Size();
-  if (item < 0) item += m_vecItems->Size();
+  item = (item + offset) % size;
+  if (item < 0)
+    item += size;
   return m_vecItems->Get(item);
 }
 
@@ -232,7 +237,7 @@ bool CGUIMediaWindow::OnMessage(CGUIMessage& message)
     if (m_canFilterAdvanced)
     {
       m_canFilterAdvanced = false;
-      m_filter.Reset();
+      m_filter->Reset();
     }
     m_strFilterPath.clear();
 
@@ -314,6 +319,8 @@ bool CGUIMediaWindow::OnMessage(CGUIMessage& message)
       if (message.GetParam1() == GUI_MSG_WINDOW_RESET)
       {
         m_vecItems->SetPath("?");
+        m_libraryFilterNodePath.clear();
+        m_libraryFilterDbPath.clear();
         return true;
       }
       else if ( message.GetParam1() == GUI_MSG_REFRESH_THUMBS )
@@ -541,6 +548,8 @@ bool CGUIMediaWindow::OnMessage(CGUIMessage& message)
         }
         if (resetHistory)
         {
+          m_libraryFilterNodePath.clear();
+          m_libraryFilterDbPath.clear();
           m_vecItems->RemoveDiscCache(GetID());
           // only compute the history for the provided path if "return" is not defined
           // (otherwise the root level for the path will be added by default to the path history
@@ -655,14 +664,14 @@ void CGUIMediaWindow::SortItems(CFileItemList &items)
     // We do this as the new SortBy methods are a superset of the SORT_METHOD methods, thus
     // not all are available. This may be removed once SORT_METHOD_* have been replaced by
     // SortBy.
-    if ((sorting.sortBy == SortBy::PLAYLIST_ORDER) && items.HasProperty(PROPERTY_SORT_ORDER))
+    if ((sorting.sortBy == SortBy::PLAYLIST_ORDER) && items.HasProperty(ITEM::PROPERTY::SORT_ORDER))
     {
-      SortBy sortBy = (SortBy)items.GetProperty(PROPERTY_SORT_ORDER).asInteger();
+      SortBy sortBy = (SortBy)items.GetProperty(ITEM::PROPERTY::SORT_ORDER).asInteger();
       if (sortBy != SortBy::NONE && sortBy != SortBy::PLAYLIST_ORDER &&
           sortBy != SortBy::PROGRAM_COUNT)
       {
         sorting.sortBy = sortBy;
-        sorting.sortOrder = items.GetProperty(PROPERTY_SORT_ASCENDING).asBoolean()
+        sorting.sortOrder = items.GetProperty(ITEM::PROPERTY::SORT_ASCENDING).asBoolean()
                                 ? SortOrder::ASCENDING
                                 : SortOrder::DESCENDING;
         const auto settings = CServiceBroker::GetSettingsComponent()->GetSettings();
@@ -752,11 +761,40 @@ bool CGUIMediaWindow::GetDirectory(const std::string &strDirectory, CFileItemLis
       SetupShares();
 
     CFileItemList dirItems;
-    if (!GetDirectoryItems(pathToUrl, dirItems, UseFileDirectories()))
+    CFileItemList nodeItems;
+    bool viaNode{false};
+    if (!m_libraryFilterDbPath.empty() && strDirectory == m_libraryFilterDbPath)
+    {
+      CURL nodeUrl{m_libraryFilterNodePath};
+      viaNode = GetDirectoryItems(nodeUrl, nodeItems, UseFileDirectories());
+      if (viaNode)
+      {
+        if (nodeItems.GetPath() != m_libraryFilterDbPath)
+        {
+          // Refresh() keeps the filter path, so move it to the new node query
+          CURL filterPathUrl{nodeItems.GetPath()};
+          if (const CURL oldFilterPathUrl{m_strFilterPath}; oldFilterPathUrl.HasOption("filter"))
+            filterPathUrl.SetOption("filter", oldFilterPathUrl.GetOption("filter"));
+          m_strFilterPath = filterPathUrl.Get();
+        }
+        m_libraryFilterDbPath = nodeItems.GetPath();
+      }
+      else if (XFILE::CDirectory::Exists(m_libraryFilterNodePath, false))
+      {
+        // still there, so cancelled or hidden: don't load the db path in its place
+        return false;
+      }
+      else
+      {
+        m_libraryFilterNodePath.clear();
+        m_libraryFilterDbPath.clear();
+      }
+    }
+    if (!viaNode && !GetDirectoryItems(pathToUrl, dirItems, UseFileDirectories()))
       return false;
 
     // assign fetched directory items
-    items.Assign(dirItems);
+    items.Assign(viaNode ? nodeItems : dirItems);
 
     // took over a second, and not normally cached, so cache it
     auto end = std::chrono::steady_clock::now();
@@ -822,7 +860,7 @@ bool CGUIMediaWindow::GetDirectory(const std::string &strDirectory, CFileItemLis
   // clear the filter
   SetProperty("filter", "");
   m_canFilterAdvanced = false;
-  m_filter.Reset();
+  m_filter->Reset();
   return true;
 }
 
@@ -864,6 +902,14 @@ bool CGUIMediaWindow::Update(const std::string &strDirectory, bool updateFilterP
     return false;
   }
 
+  if (URIUtils::IsLibraryFolder(pathNoFilter) &&
+      m_vecItems->GetProperty(ITEM::PROPERTY::LIBRARY_FILTER).asBoolean() &&
+      m_vecItems->GetPath() != pathNoFilter)
+  {
+    m_libraryFilterNodePath = pathNoFilter;
+    m_libraryFilterDbPath = m_vecItems->GetPath();
+  }
+
   if (m_vecItems->GetLabel().empty())
   {
     // Removable sources
@@ -901,16 +947,30 @@ bool CGUIMediaWindow::Update(const std::string &strDirectory, bool updateFilterP
     else if (iWindow == WINDOW_GAMES)
       showLabel = 35250; // "Add games..."
   }
-  if (m_vecItems->IsPath("sources://video/"))
-    showLabel = 999;
-  else if (m_vecItems->IsPath("sources://music/"))
-    showLabel = 998;
-  else if (m_vecItems->IsPath("sources://pictures/"))
-    showLabel = 997;
-  else if (m_vecItems->IsPath("sources://files/"))
-    showLabel = 1026;
-  else if (m_vecItems->IsPath("sources://games/"))
-    showLabel = 35250; // "Add games..."
+  if (const std::optional<MediaSection> section{
+          XFILE::CSourcesDirectory::SectionOf(m_vecItems->GetPath())})
+  {
+    switch (*section)
+    {
+      case MediaSection::VIDEO:
+        showLabel = 999;
+        break;
+      case MediaSection::MUSIC:
+        showLabel = 998;
+        break;
+      case MediaSection::PICTURES:
+        showLabel = 997;
+        break;
+      case MediaSection::FILES:
+        showLabel = 1026;
+        break;
+      case MediaSection::GAMES:
+        showLabel = 35250; // "Add games..."
+        break;
+      case MediaSection::PROGRAMS:
+        break;
+    }
+  }
    // Add 'Add source ' item
   if (showLabel && (m_vecItems->Size() == 0 || !m_guiState->DisableAddSourceButtons()) &&
       iWindow != WINDOW_MUSIC_PLAYLIST_EDITOR)
@@ -934,7 +994,15 @@ bool CGUIMediaWindow::Update(const std::string &strDirectory, bool updateFilterP
   // Check whether to enabled advanced filtering based on the content type
   m_canFilterAdvanced = CheckFilterAdvanced(*m_vecItems);
   if (m_canFilterAdvanced)
-    m_filter.SetType(m_vecItems->GetContent());
+  {
+    const std::optional<MEDIA::LIBRARY_QUERY::TYPE> type{
+        MEDIA::LIBRARY_QUERY::TypeFromName(m_vecItems->GetContent())};
+    if (type)
+    {
+      m_filter->SetType(*type);
+    }
+    m_canFilterAdvanced = type.has_value();
+  }
 
   //  Ask the derived class if it wants to load additional info
   //  for the fileitems like media info or additional
@@ -1114,7 +1182,7 @@ bool CGUIMediaWindow::OnClick(int iItem, const std::string &player)
     // if we have a filtered list, we need to add the filtered
     // path to be able to come back to the filtered view
     std::string strCurrentDirectory = m_vecItems->GetPath();
-    if (m_canFilterAdvanced && !m_filter.IsEmpty() &&
+    if (m_canFilterAdvanced && !m_filter->IsEmpty() &&
         !URIUtils::PathEquals(m_strFilterPath, strCurrentDirectory))
     {
       m_history.RemoveParentPath();
@@ -1304,7 +1372,8 @@ bool CGUIMediaWindow::GoParentFolder()
     return false;
 
   // No items to show so go another level up
-  if (!m_vecItems->GetPath().empty() && (m_filter.IsEmpty() ? m_vecItems->Size() : m_unfilteredItems->Size()) <= 0)
+  if (!m_vecItems->GetPath().empty() &&
+      (m_filter->IsEmpty() ? m_vecItems->Size() : m_unfilteredItems->Size()) <= 0)
   {
     CGUIDialogKaiToast::QueueNotification(
         CGUIDialogKaiToast::Info,
@@ -1879,10 +1948,14 @@ void CGUIMediaWindow::UpdateFilterPath(const std::string &strDirectory, const CF
   // as preset or if it's empty
   if (updateFilterPath || m_strFilterPath.empty())
   {
-    if (items.HasProperty(PROPERTY_PATH_DB))
-      m_strFilterPath = items.GetProperty(PROPERTY_PATH_DB).asString();
+    if (items.HasProperty(ITEM::PROPERTY::PATH_DB))
+    {
+      m_strFilterPath = items.GetProperty(ITEM::PROPERTY::PATH_DB).asString();
+    }
     else
+    {
       m_strFilterPath = items.GetPath();
+    }
   }
 
   // maybe the filter path can contain a filter
@@ -1900,11 +1973,11 @@ void CGUIMediaWindow::UpdateFilterPath(const std::string &strDirectory, const CF
   // check if there is a filter and re-apply it
   if (canfilter && !filter.empty())
   {
-    if (!m_filter.LoadFromJson(filter))
+    if (!m_filter->LoadFromJson(filter))
     {
       CLog::Log(LOGWARNING,
                 "CGUIMediaWindow::UpdateFilterPath(): unable to load existing filter ({})", filter);
-      m_filter.Reset();
+      m_filter->Reset();
       m_strFilterPath = m_vecItems->GetPath();
     }
     else
@@ -1933,14 +2006,18 @@ void CGUIMediaWindow::OnFilterItems(const std::string &filter)
   // if the filter has changed, get the new filter path
   if (filtered && m_canFilterAdvanced)
   {
-    if (items.HasProperty(PROPERTY_PATH_DB))
-      m_strFilterPath = items.GetProperty(PROPERTY_PATH_DB).asString();
+    if (items.HasProperty(ITEM::PROPERTY::PATH_DB))
+    {
+      m_strFilterPath = items.GetProperty(ITEM::PROPERTY::PATH_DB).asString();
+    }
     // only set m_strFilterPath if it hasn't been set before
     // otherwise we might overwrite it with a non-filter path
     // in case GetFilteredItems() returns true even though no
     // db-based filter (e.g. watched filter) has been applied
     else if (m_strFilterPath.empty())
+    {
       m_strFilterPath = items.GetPath();
+    }
   }
 
   GetGroupedItems(*m_vecItems);
@@ -1971,6 +2048,9 @@ void CGUIMediaWindow::OnFilterItems(const std::string &filter)
     if (pItem->IsFolder())
     {
       CURL itemUrl(pItem->GetPath());
+      if (itemUrl.IsLosslessURI())
+        continue;
+
       if (!filterOption.empty())
         itemUrl.SetOption("filter", filterOption);
       else
@@ -1982,12 +2062,14 @@ void CGUIMediaWindow::OnFilterItems(const std::string &filter)
   SetProperty("filter", filter);
   if (filtered && m_canFilterAdvanced)
   {
+    CURL curUrl;
     // to be able to select the same item as before we need to adjust
     // the path of the item i.e. add or remove the "filter=" URL option
     // but that's only necessary for folder items
-    if (currentItem.get() && currentItem->IsFolder())
+    if (currentItem.get() && currentItem->IsFolder() &&
+        !(curUrl = CURL{currentItemPath}).IsLosslessURI())
     {
-      CURL curUrl(currentItemPath), newUrl(m_strFilterPath);
+      CURL newUrl{m_strFilterPath};
       if (newUrl.HasOption("filter"))
         curUrl.SetOption("filter", newUrl.GetOption("filter"));
       else if (curUrl.HasOption("filter"))
@@ -2070,11 +2152,13 @@ bool CGUIMediaWindow::GetAdvanceFilteredItems(CFileItemList &items)
   // and there hasn't been a filter applied before which
   // would have to be removed
   CURL url(m_strFilterPath);
-  if (m_filter.IsEmpty() && !url.HasOption("filter"))
+  if (m_filter->IsEmpty() && !url.HasOption("filter"))
+  {
     return false;
+  }
 
   CFileItemList resultItems;
-  XFILE::CSmartPlaylistDirectory::GetDirectory(m_filter, resultItems, m_strFilterPath, true);
+  XFILE::CSmartPlaylistDirectory::GetDirectory(*m_filter, resultItems, m_strFilterPath, true);
 
   // put together a lookup map for faster path comparison
   std::map<std::string, CFileItemPtr> lookup;
@@ -2123,15 +2207,17 @@ bool CGUIMediaWindow::GetAdvanceFilteredItems(CFileItemList &items)
   items.ClearItems();
   items.Append(filteredItems);
   items.SetPath(resultItems.GetPath());
-  if (resultItems.HasProperty(PROPERTY_PATH_DB))
-    items.SetProperty(PROPERTY_PATH_DB, resultItems.GetProperty(PROPERTY_PATH_DB));
+  if (resultItems.HasProperty(ITEM::PROPERTY::PATH_DB))
+  {
+    items.SetProperty(ITEM::PROPERTY::PATH_DB, resultItems.GetProperty(ITEM::PROPERTY::PATH_DB));
+  }
   return true;
 }
 
 bool CGUIMediaWindow::IsFiltered()
 {
   return (!m_canFilterAdvanced && !GetProperty("filter").empty()) ||
-         (m_canFilterAdvanced && !m_filter.IsEmpty());
+         (m_canFilterAdvanced && !m_filter->IsEmpty());
 }
 
 bool CGUIMediaWindow::IsSameStartFolder(const std::string &dir)
@@ -2168,7 +2254,9 @@ bool CGUIMediaWindow::Filter(bool advanced /* = true */)
   }
   // advanced filtering
   else
-    CGUIDialogMediaFilter::ShowAndEditMediaFilter(m_strFilterPath, m_filter);
+  {
+    CGUIDialogMediaFilter::ShowAndEditMediaFilter(m_strFilterPath, *m_filter);
+  }
 
   return true;
 }

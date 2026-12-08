@@ -144,8 +144,8 @@ bool CGUIWindowFullScreen::OnAction(const CAction &action)
       {
         CVideoSettings vs = appPlayer->GetVideoSettings();
         vs.m_ViewMode = CViewModeSettings::GetNextQuickCycleViewMode(vs.m_ViewMode);
-        appPlayer->SetRenderViewMode(vs.m_ViewMode, vs.m_CustomZoomAmount, vs.m_CustomPixelRatio,
-                                     vs.m_CustomVerticalShift, vs.m_CustomNonLinStretch);
+        appPlayer->SetRenderViewMode(vs.m_ViewMode, vs.m_CustomPixelRatio, vs.m_CustomVerticalShift,
+                                     vs.m_CustomNonLinStretch);
       }
       else
         m_viewModeChanged = true;
@@ -401,7 +401,9 @@ void CGUIWindowFullScreen::RenderPicture(bool clear, bool gui)
   context.SetRenderingResolution(context.GetVideoResolution(), false);
   auto& components = CServiceBroker::GetAppComponents();
   const auto appPlayer = components.GetComponent<CApplicationPlayer>();
+  const CRect clip = context.ClipToVideo();
   appPlayer->Render(clear, 255, gui);
+  context.SetClip(clip);
   context.SetRenderingResolution(m_coordsRes, m_needsScaling);
 }
 

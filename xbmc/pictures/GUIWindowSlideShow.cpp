@@ -13,13 +13,16 @@
 #include "GUIDialogPictureInfo.h"
 #include "GUIInfoManager.h"
 #include "GUIUserMessages.h"
+#include "PlayListPlayer.h"
 #include "ServiceBroker.h"
 #include "URL.h"
 #include "application/Application.h"
 #include "application/ApplicationComponents.h"
 #include "application/ApplicationPlayer.h"
 #include "application/ApplicationPowerHandling.h"
+#include "cores/VideoPlayer/DVDCodecs/Video/DVDVideoCodec.h"
 #include "filesystem/Directory.h"
+#include "filesystem/File.h"
 #include "guilib/GUIComponent.h"
 #include "guilib/GUILabelControl.h"
 #include "guilib/GUIWindowManager.h"
@@ -29,10 +32,14 @@
 #include "input/actions/ActionIDs.h"
 #include "input/mouse/MouseEvent.h"
 #include "interfaces/AnnouncementManager.h"
+#include "messaging/ApplicationMessenger.h"
 #include "pictures/GUIViewStatePictures.h"
+#include "pictures/MotionPhoto.h"
 #include "pictures/PictureThumbLoader.h"
 #include "pictures/SlideShowDelegator.h"
+#include "pictures/UltraHdr.h"
 #include "playlists/PlayListTypes.h"
+#include "pvr/channels/PVRChannel.h"
 #include "rendering/RenderSystem.h"
 #include "resources/LocalizeStrings.h"
 #include "resources/ResourcesComponent.h"
@@ -49,7 +56,10 @@
 #include "video/VideoFileItemClassify.h"
 #include "windowing/WinSystem.h"
 
+#include <algorithm>
 #include <memory>
+#include <mutex>
+#include <variant>
 
 using namespace KODI;
 using namespace KODI::VIDEO;
@@ -104,6 +114,17 @@ void CBackgroundPicLoader::Process()
         auto start = std::chrono::steady_clock::now();
         std::unique_ptr<CTexture> texture =
             CTexture::LoadFromFile(m_strFileName, m_maxWidth, m_maxHeight);
+        std::string motionClip;
+        if (texture && m_checkMotion)
+          motionClip = KODI::PICTURE::ExtractMotionPhotoClip(m_strFileName);
+        std::unique_ptr<CTexture> gainMapTexture;
+        KODI::PICTURE::GainMap gainMap;
+        if (texture && m_checkHdr)
+          gainMap = KODI::PICTURE::ReadGainMap(m_strFileName);
+        if (!gainMap.image.empty())
+          gainMapTexture = CTexture::LoadFromFileInMemory(
+              reinterpret_cast<unsigned char*>(gainMap.image.data()), gainMap.image.size(),
+              "image/jpeg", m_maxWidth, m_maxHeight);
 
         auto end = std::chrono::steady_clock::now();
         auto duration = std::chrono::duration_cast<std::chrono::milliseconds>(end - start);
@@ -126,8 +147,8 @@ void CBackgroundPicLoader::Process()
               bFullSize = true;
           }
         }
-        m_pCallback->OnLoadPic(m_iPic, m_iSlideNumber, m_strFileName, std::move(texture),
-                               bFullSize);
+        m_pCallback->OnLoadPic(m_iPic, m_iSlideNumber, m_strFileName, std::move(texture), bFullSize,
+                               motionClip, std::move(gainMapTexture), gainMap.params);
         m_isLoading = false;
       }
     }
@@ -137,13 +158,21 @@ void CBackgroundPicLoader::Process()
               totalTime.count(), totalTime.count() / count);
 }
 
-void CBackgroundPicLoader::LoadPic(int iPic, int iSlideNumber, const std::string &strFileName, const int maxWidth, const int maxHeight)
+void CBackgroundPicLoader::LoadPic(int iPic,
+                                   int iSlideNumber,
+                                   const std::string& strFileName,
+                                   const int maxWidth,
+                                   const int maxHeight,
+                                   bool checkMotion,
+                                   bool checkHdr)
 {
   m_iPic = iPic;
   m_iSlideNumber = iSlideNumber;
   m_strFileName = strFileName;
   m_maxWidth = maxWidth;
   m_maxHeight = maxHeight;
+  m_checkMotion = checkMotion;
+  m_checkHdr = checkHdr;
   m_isLoading = true;
   m_loadPic.Set();
 }
@@ -163,68 +192,65 @@ CGUIWindowSlideShow::~CGUIWindowSlideShow()
   CServiceBroker::GetAnnouncementManager()->RemoveAnnouncer(this);
 }
 
-void CGUIWindowSlideShow::Announce(ANNOUNCEMENT::AnnouncementFlag flag,
-                                   const std::string& sender,
-                                   const std::string& message,
-                                   const CVariant& data)
+void CGUIWindowSlideShow::OnPlayerEvent(const ANNOUNCEMENT::PlayerEvent& event)
 {
-  if (message == "OnPlay" || message == "OnResume")
-  {
-    if (data.isMember("player") && data["player"].isMember("playerid") &&
-        data["player"]["playerid"] == static_cast<int>(PLAYLIST::Id::TYPE_VIDEO))
-      Close();
-  }
+  namespace PLAYER = ANNOUNCEMENT::EVENT::PLAYER;
+  const CFileItem* item{nullptr};
+  if (const auto* play = std::get_if<PLAYER::Play>(&event))
+    item = play->item.get();
+  else if (const auto* resume = std::get_if<PLAYER::Resume>(&event))
+    item = resume->item.get();
+  else
+    return;
+
+  // Temporary: only the video playlist or a TV channel takes over the screen, as the v14 player
+  // id told, until the playlist rewrite announces the streams of what plays.
+  PLAYLIST::Id playerId{CServiceBroker::GetPlaylistPlayer().GetCurrentPlaylist()};
+  if (item && item->HasPVRChannelInfoTag())
+    playerId = item->GetPVRChannelInfoTag()->IsRadio() ? PLAYLIST::Id::TYPE_MUSIC
+                                                       : PLAYLIST::Id::TYPE_VIDEO;
+
+  if (playerId == PLAYLIST::Id::TYPE_VIDEO && !PLAYER::IsPicture(item))
+    Close();
 }
 
+// Temporary: the slideshow announces its own slides, as a playlist that is none of the two and
+// with the streams of the screen it takes, until the playlist rewrite announces them.
 void CGUIWindowSlideShow::AnnouncePlayerPlay(const CFileItemPtr& item)
 {
-  CVariant param;
-  param["player"]["speed"] = m_bSlideShow && !m_bPause ? 1 : 0;
-  param["player"]["playerid"] = static_cast<int>(PLAYLIST::Id::TYPE_PICTURE);
-  CServiceBroker::GetAnnouncementManager()->Announce(ANNOUNCEMENT::Player, "OnPlay", item, param);
+  CServiceBroker::GetAnnouncementManager()->Announce(
+      ANNOUNCEMENT::PlayerEvent{ANNOUNCEMENT::EVENT::PLAYER::Play{
+          item, m_bSlideShow && !m_bPause ? 1 : 0, MEDIA::Streams::Video}});
 }
 
 void CGUIWindowSlideShow::AnnouncePlayerPause(const CFileItemPtr& item)
 {
-  CVariant param;
-  param["player"]["speed"] = 0;
-  param["player"]["playerid"] = static_cast<int>(PLAYLIST::Id::TYPE_PICTURE);
-  CServiceBroker::GetAnnouncementManager()->Announce(ANNOUNCEMENT::Player, "OnPause", item, param);
+  CServiceBroker::GetAnnouncementManager()->Announce(
+      ANNOUNCEMENT::PlayerEvent{ANNOUNCEMENT::EVENT::PLAYER::Pause{item, MEDIA::Streams::Video}});
 }
 
 void CGUIWindowSlideShow::AnnouncePlayerStop(const CFileItemPtr& item)
 {
-  CVariant param;
-  param["player"]["playerid"] = static_cast<int>(PLAYLIST::Id::TYPE_PICTURE);
-  param["end"] = true;
-  CServiceBroker::GetAnnouncementManager()->Announce(ANNOUNCEMENT::Player, "OnStop", item, param);
+  CServiceBroker::GetAnnouncementManager()->Announce(ANNOUNCEMENT::PlayerEvent{
+      ANNOUNCEMENT::EVENT::PLAYER::Stop{item, true, MEDIA::Streams::Video}});
 }
 
 void CGUIWindowSlideShow::AnnouncePlaylistClear()
 {
-  CVariant data;
-  data["playlistid"] = static_cast<int>(PLAYLIST::Id::TYPE_PICTURE);
-  CServiceBroker::GetAnnouncementManager()->Announce(ANNOUNCEMENT::Playlist, "OnClear", data);
+  CServiceBroker::GetAnnouncementManager()->Announce(
+      ANNOUNCEMENT::PlaylistEvent{ANNOUNCEMENT::EVENT::PLAYLIST::Clear{std::nullopt}});
 }
 
 void CGUIWindowSlideShow::AnnouncePlaylistAdd(const CFileItemPtr& item, int pos)
 {
-  CVariant data;
-  data["playlistid"] = static_cast<int>(PLAYLIST::Id::TYPE_PICTURE);
-  data["position"] = pos;
-  CServiceBroker::GetAnnouncementManager()->Announce(ANNOUNCEMENT::Playlist, "OnAdd", item, data);
+  CServiceBroker::GetAnnouncementManager()->Announce(
+      ANNOUNCEMENT::PlaylistEvent{ANNOUNCEMENT::EVENT::PLAYLIST::Add{std::nullopt, pos, item}});
 }
 
-void CGUIWindowSlideShow::AnnouncePropertyChanged(const std::string &strProperty, const CVariant &value)
+void CGUIWindowSlideShow::AnnounceShuffled()
 {
-  if (strProperty.empty() || value.isNull())
-    return;
-
-  CVariant data;
-  data["player"]["playerid"] = static_cast<int>(PLAYLIST::Id::TYPE_PICTURE);
-  data["property"][strProperty] = value;
-  CServiceBroker::GetAnnouncementManager()->Announce(ANNOUNCEMENT::Player, "OnPropertyChanged",
-                                                     data);
+  CServiceBroker::GetAnnouncementManager()->Announce(ANNOUNCEMENT::PlaylistEvent{
+      ANNOUNCEMENT::EVENT::PLAYLIST::PropertiesChanged{std::nullopt, true, std::nullopt}});
 }
 
 bool CGUIWindowSlideShow::IsPlaying() const
@@ -234,12 +260,20 @@ bool CGUIWindowSlideShow::IsPlaying() const
 
 void CGUIWindowSlideShow::Reset()
 {
+  CloseMotionClip();
   m_bSlideShow = false;
   m_bShuffled = false;
   m_bPause = false;
   m_bPlayingVideo = false;
   m_iVideoSlide = -1;
+  m_bPlayingMotion = false;
+  m_iMotionSlide = -1;
+  m_iMotionClipsSlide = -1;
   m_bErrorMessage = false;
+  {
+    std::unique_lock lock(m_motionClipsSection);
+    m_motionClips.clear();
+  }
 
   if (m_Image[0])
   {
@@ -247,15 +281,17 @@ void CGUIWindowSlideShow::Reset()
     m_Image[0]->Close();
   }
 
-  m_Image[0] = CSlideShowPic::CreateSlideShowPicture();
-
   if (m_Image[1])
   {
     m_Image[1]->UnLoad();
     m_Image[1]->Close();
   }
 
-  m_Image[1] = CSlideShowPic::CreateSlideShowPicture();
+  // The pictures can own GL resources, so only the GUI thread destroys them
+  if (!m_Image[0] || CServiceBroker::GetAppMessenger()->IsProcessThread())
+    ReplacePictures();
+  else
+    m_replacePictures = true;
 
   m_fRotate = 0.0f;
   m_fInitialRotate = 0.0f;
@@ -269,7 +305,23 @@ void CGUIWindowSlideShow::Reset()
   m_iLastFailedNextSlide = -1;
   m_slides.clear();
   AnnouncePlaylistClear();
+  // Reset() can run on another thread, so Process() switches the display
+  m_hdrStale = true;
   m_Resolution = CServiceBroker::GetWinSystem()->GetGfxContext().GetVideoResolution();
+}
+
+void CGUIWindowSlideShow::ReplacePictures()
+{
+  m_replacePictures = false;
+  m_Image[0] = CSlideShowPic::CreateSlideShowPicture();
+  m_Image[1] = CSlideShowPic::CreateSlideShowPicture();
+}
+
+void CGUIWindowSlideShow::ReplacePicturesIfPending()
+{
+  // The background loader fills the pictures from its own thread
+  if (m_replacePictures && !(m_pBackgroundLoader && m_pBackgroundLoader->IsLoading()))
+    ReplacePictures();
 }
 
 void CGUIWindowSlideShow::OnDeinitWindow(int nextWindowID)
@@ -278,6 +330,15 @@ void CGUIWindowSlideShow::OnDeinitWindow(int nextWindowID)
   {
     //FIXME: Use GUI resolution for now
     //CServiceBroker::GetWinSystem()->GetGfxContext().SetVideoResolution(CDisplaySettings::GetInstance().GetCurrentResolution(), true);
+  }
+
+  SetHdrOutput(false);
+
+  if (m_bPlayingMotion)
+  {
+    // The clip is part of the photo, so it ends with the slideshow
+    CloseMotionClip();
+    EndMotion();
   }
 
   if (nextWindowID != WINDOW_FULLSCREEN_VIDEO &&
@@ -298,11 +359,25 @@ void CGUIWindowSlideShow::OnDeinitWindow(int nextWindowID)
     // and close the images.
     m_Image[0]->Close();
     m_Image[1]->Close();
+
+    {
+      std::unique_lock lock(m_motionClipsSection);
+      m_motionClips.clear();
+    }
+    KODI::PICTURE::ClearMotionPhotoClips();
   }
   CServiceBroker::GetGUI()->GetInfoManager().GetInfoProviders().GetPicturesInfoProvider().SetCurrentSlide(nullptr);
   m_bSlideShow = false;
 
   CGUIDialog::OnDeinitWindow(nextWindowID);
+}
+
+void CGUIWindowSlideShow::FreeResources(bool forceUnLoad)
+{
+  m_Image[0]->Free();
+  m_Image[1]->Free();
+
+  CGUIDialog::FreeResources(forceUnLoad);
 }
 
 void CGUIWindowSlideShow::Add(const CFileItem *picture)
@@ -420,6 +495,15 @@ void CGUIWindowSlideShow::Process(unsigned int currentTime, CDirtyRegionList &re
   const auto appPower = components.GetComponent<CApplicationPowerHandling>();
   if (m_bSlideShow && !m_bPause && !appPower->IsInScreenSaver())
     appPower->ResetScreenSaver();
+  // A slideshow that Reset() replaced or emptied with its window still open starts again in
+  // SDR, allowed HDR by what the new one holds
+  if (m_hdrStale.exchange(false))
+  {
+    SetHdrOutput(false);
+    m_hdrEntered = false;
+    m_showHdr = ShowsHdr();
+  }
+  ReplacePicturesIfPending();
   int iSlides = m_slides.size();
   if (!iSlides)
     return;
@@ -556,7 +640,8 @@ void CGUIWindowSlideShow::Process(unsigned int currentTime, CDirtyRegionList &re
       GetCheckedSize((float)res.iWidth * m_fZoom,
         (float)res.iHeight * m_fZoom,
         maxWidth, maxHeight);
-      m_pBackgroundLoader->LoadPic(m_iCurrentPic, m_iCurrentSlide, picturePath, maxWidth, maxHeight);
+      m_pBackgroundLoader->LoadPic(m_iCurrentPic, m_iCurrentSlide, picturePath, maxWidth, maxHeight,
+                                   !IsVideo(*item) && !m_hdrOutput, m_showHdr && !IsVideo(*item));
       m_iLastFailedNextSlide = -1;
       m_bLoadNextPic = false;
     }
@@ -586,7 +671,9 @@ void CGUIWindowSlideShow::Process(unsigned int currentTime, CDirtyRegionList &re
       GetCheckedSize((float)res.iWidth * m_fZoom,
                      (float)res.iHeight * m_fZoom,
                      maxWidth, maxHeight);
-      m_pBackgroundLoader->LoadPic(1 - m_iCurrentPic, m_iNextSlide, picturePath, maxWidth, maxHeight);
+      m_pBackgroundLoader->LoadPic(1 - m_iCurrentPic, m_iNextSlide, picturePath, maxWidth,
+                                   maxHeight, !IsVideo(*item) && !m_hdrOutput,
+                                   m_showHdr && !IsVideo(*item));
     }
   }
 
@@ -628,6 +715,7 @@ void CGUIWindowSlideShow::Process(unsigned int currentTime, CDirtyRegionList &re
       if (appPlayer->IsPlayingVideo())
         appPlayer->ClosePlayer();
       m_bPlayingVideo = false;
+      m_bPlayingMotion = false;
       m_iVideoSlide = -1;
 
       // first time render the next image, make sure using current display effect.
@@ -708,6 +796,53 @@ void CGUIWindowSlideShow::Process(unsigned int currentTime, CDirtyRegionList &re
   if (bPlayVideo && !PlayVideo())
       return;
 
+  // Only the current and next pictures' clips can still play
+  if (m_iMotionClipsSlide != m_iCurrentSlide)
+  {
+    m_iMotionClipsSlide = m_iCurrentSlide;
+    const std::string& current = m_slides.at(m_iCurrentSlide)->GetDynPath();
+    const std::string& next = m_slides.at(m_iNextSlide)->GetDynPath();
+    std::unique_lock lock(m_motionClipsSection);
+    std::erase_if(m_motionClips,
+                  [&current, &next](const auto& clip)
+                  {
+                    if (clip.first == current || clip.first == next)
+                      return false;
+                    XFILE::CFile::Delete(clip.second);
+                    return true;
+                  });
+  }
+
+  if (m_hdrOutput && !m_showHdr)
+    SetHdrOutput(false);
+
+  // The first HDR picture switches the display to HDR, and it stays there until the slideshow ends.
+  // A video sets the display up for itself, so the next picture after one switches back.
+  if (m_showHdr && !m_hdrOutput && !m_bPlayingVideo && m_Image[m_iCurrentPic]->IsLoaded() &&
+      (m_Image[m_iCurrentPic]->HasGainMap() ||
+       (m_hdrEntered && !IsVideo(*m_slides.at(m_iCurrentSlide)))))
+  {
+    SetHdrOutput(true);
+    m_hdrEntered = m_hdrEntered || m_hdrOutput;
+  }
+
+  // A new visit to a moving photo plays its clip again, even if a video was showing in between
+  if (m_iMotionSlide != m_iCurrentSlide)
+    m_iMotionSlide = -1;
+
+  // While browsing by hand, a moving photo plays its clip each time it comes up. Its clip isn't
+  // HDR, so it doesn't play while the display is in HDR.
+  if ((!m_bSlideShow || m_bPause) && !m_bPlayingVideo && !m_hdrOutput &&
+      m_iMotionSlide != m_iCurrentSlide && m_Image[m_iCurrentPic]->IsLoaded() &&
+      m_Image[m_iCurrentPic]->SlideNumber() == m_iCurrentSlide &&
+      !m_Image[m_iCurrentPic]->DrawNextImage())
+  {
+    m_iMotionSlide = m_iCurrentSlide;
+    // The clip would take the player from any music playing, and the music wouldn't come back
+    if (!appPlayer || !appPlayer->IsPlayingAudio())
+      PlayMotion();
+  }
+
   if (m_Image[m_iCurrentPic]->IsLoaded())
     CServiceBroker::GetGUI()->GetInfoManager().GetInfoProviders().GetPicturesInfoProvider().SetCurrentSlide(m_slides.at(m_iCurrentSlide).get());
 
@@ -716,7 +851,9 @@ void CGUIWindowSlideShow::Process(unsigned int currentTime, CDirtyRegionList &re
   // render pass): MarkDirty every frame to keep the render pass running.
   // D2P (video has its own hardware plane): video updates independently
   // of the render pass.
-  if (IsVideo(*m_slides.at(m_iCurrentSlide)) && appPlayer && !appPlayer->IsRenderingVideoLayer())
+  if ((IsVideo(*m_slides.at(m_iCurrentSlide)) && appPlayer &&
+       !appPlayer->IsRenderingVideoLayer()) ||
+      m_bPlayingMotion)
   {
     MarkDirtyRegion();
   }
@@ -730,19 +867,19 @@ void CGUIWindowSlideShow::Render()
     return;
 
   CGraphicContext& gfxCtx = CServiceBroker::GetWinSystem()->GetGfxContext();
-  // HDR video is drawn underneath the GUI, by the window below the slideshow
-  const bool hdrVideo =
-      IsVideo(*m_slides.at(m_iCurrentSlide)) && CServiceBroker::GetWinSystem()->IsHdrComposite();
-  gfxCtx.Clear(hdrVideo ? 0 : 0xff000000);
+  // HDR pictures are drawn underneath the GUI by RenderEx(), and HDR video by the window below
+  // the slideshow
+  const bool hdrUnderneath =
+      m_hdrOutput || (IsShowingVideo() && CServiceBroker::GetWinSystem()->IsHdrComposite());
+  gfxCtx.Clear(hdrUnderneath ? 0 : 0xff000000);
 
-  auto& components = CServiceBroker::GetAppComponents();
-  const auto appPlayer = components.GetComponent<CApplicationPlayer>();
-
-  // Keep the video's thumbnail up until its first frame
-  if (IsVideo(*m_slides.at(m_iCurrentSlide)) && appPlayer->IsRenderingVideo())
+  if (IsShowingVideo())
   {
     gfxCtx.SetViewWindow(0, 0, m_coordsRes.iWidth, m_coordsRes.iHeight);
     gfxCtx.SetRenderingResolution(gfxCtx.GetVideoResolution(), false);
+
+    auto& components = CServiceBroker::GetAppComponents();
+    const auto appPlayer = components.GetComponent<CApplicationPlayer>();
 
     if (appPlayer->IsRenderingVideoLayer())
     {
@@ -764,10 +901,10 @@ void CGUIWindowSlideShow::Render()
   else
   {
     if (m_Image[m_iCurrentPic]->IsLoaded())
-      m_Image[m_iCurrentPic]->Render();
+      m_Image[m_iCurrentPic]->Render(!m_hdrOutput);
 
     if (m_Image[m_iCurrentPic]->DrawNextImage() && m_Image[1 - m_iCurrentPic]->IsLoaded())
-      m_Image[1 - m_iCurrentPic]->Render();
+      m_Image[1 - m_iCurrentPic]->Render(!m_hdrOutput);
   }
 
   RenderErrorMessage();
@@ -776,11 +913,26 @@ void CGUIWindowSlideShow::Render()
 
 void CGUIWindowSlideShow::RenderEx()
 {
-  if (IsVideo(*m_slides.at(m_iCurrentSlide)))
+  if (IsShowingVideo())
   {
     auto& components = CServiceBroker::GetAppComponents();
     const auto appPlayer = components.GetComponent<CApplicationPlayer>();
     appPlayer->Render(false, 255, false);
+  }
+  else if (m_hdrOutput)
+  {
+    CServiceBroker::GetWinSystem()->GetGfxContext().SetRenderingResolution(m_coordsRes,
+                                                                           m_needsScaling);
+    bool rendered = true;
+    if (m_Image[m_iCurrentPic]->IsLoaded())
+      rendered = m_Image[m_iCurrentPic]->RenderHdr();
+
+    if (m_Image[m_iCurrentPic]->DrawNextImage() && m_Image[1 - m_iCurrentPic]->IsLoaded())
+      rendered = m_Image[1 - m_iCurrentPic]->RenderHdr() && rendered;
+
+    // Process() switches back to SDR
+    if (!rendered)
+      m_showHdr = false;
   }
 
   CGUIWindow::RenderEx();
@@ -951,6 +1103,12 @@ bool CGUIWindowSlideShow::OnAction(const CAction &action)
     }
     else if (!m_bSlideShow || m_bPause)
     {
+      // A running slideshow shows moving photos as stills
+      if (m_bPlayingMotion)
+      {
+        CloseMotionClip();
+        EndMotion();
+      }
       m_bSlideShow = true;
       m_bPause = false;
       SetDirection(1);
@@ -1068,6 +1226,11 @@ bool CGUIWindowSlideShow::OnMessage(CGUIMessage& message)
       else
         m_Resolution = CServiceBroker::GetWinSystem()->GetGfxContext().GetVideoResolution();
 
+      m_showHdr = ShowsHdr();
+      m_hdrEntered = false;
+      m_hdrStale = false;
+      ReplacePicturesIfPending();
+
       CGUIDialog::OnMessage(message);
 
       // turn off slideshow if we only have 1 image
@@ -1120,6 +1283,11 @@ bool CGUIWindowSlideShow::OnMessage(CGUIMessage& message)
 
     case GUI_MSG_PLAYBACK_STOPPED:
       {
+        if (m_bPlayingMotion)
+        {
+          EndMotion();
+          break;
+        }
         if (m_bPlayingVideo)
         {
           m_bPlayingVideo = false;
@@ -1132,6 +1300,11 @@ bool CGUIWindowSlideShow::OnMessage(CGUIMessage& message)
 
     case GUI_MSG_PLAYBACK_ENDED:
       {
+        if (m_bPlayingMotion)
+        {
+          EndMotion();
+          break;
+        }
         if (m_bPlayingVideo)
         {
           m_bPlayingVideo = false;
@@ -1155,6 +1328,13 @@ bool CGUIWindowSlideShow::OnMessage(CGUIMessage& message)
       break;
 
       case GUI_MSG_PLAYBACK_ERROR:
+        // A moving photo whose clip won't play stays in the slideshow as a photo
+        if (m_bPlayingMotion &&
+            !CServiceBroker::GetAppComponents().GetComponent<CApplicationPlayer>()->IsPlaying())
+        {
+          EndMotion();
+          break;
+        }
         // While a player is running, the error is a late one from a video already left behind
         if (m_bPlayingVideo && m_iVideoSlide >= 0 &&
             m_iVideoSlide < static_cast<int>(m_slides.size()) &&
@@ -1246,6 +1426,8 @@ bool CGUIWindowSlideShow::PlayVideo()
   CLog::Log(LOGDEBUG, "Playing current video slide {}", item->GetPath());
   m_bPlayingVideo = true;
   m_iVideoSlide = m_iCurrentSlide;
+  // The video sets up the display for itself
+  SetHdrOutput(false);
   // The clip plays inside the slideshow, so it mustn't switch the display mode like a film
   const bool startWindowed = CMediaSettings::GetInstance().DoesMediaStartWindowed();
   CMediaSettings::GetInstance().SetMediaStartWindowed(true);
@@ -1263,6 +1445,135 @@ bool CGUIWindowSlideShow::PlayVideo()
   return false;
 }
 
+bool CGUIWindowSlideShow::PlayMotion()
+{
+  const std::string clip = GetMotionClip(*m_slides.at(m_iCurrentSlide));
+  if (clip.empty())
+    return false;
+
+  CLog::Log(LOGDEBUG, "Playing the clip of moving photo {}",
+            m_slides.at(m_iCurrentSlide)->GetPath());
+  m_bPlayingVideo = true;
+  m_bPlayingMotion = true;
+  m_motionClip = clip;
+  m_iVideoSlide = m_iCurrentSlide;
+  // The clip is part of the photo, so it mustn't switch the display mode like a film
+  const bool startWindowed = CMediaSettings::GetInstance().DoesMediaStartWindowed();
+  CMediaSettings::GetInstance().SetMediaStartWindowed(true);
+  const bool ret = g_application.PlayFile(CFileItem(clip, false), "");
+  CMediaSettings::GetInstance().SetMediaStartWindowed(startWindowed);
+  if (!ret)
+    EndMotion();
+  return ret;
+}
+
+void CGUIWindowSlideShow::EndMotion()
+{
+  m_bPlayingMotion = false;
+  m_motionClip.clear();
+  m_bPlayingVideo = false;
+  m_iVideoSlide = -1;
+  MarkDirtyRegion();
+}
+
+void CGUIWindowSlideShow::CloseMotionClip()
+{
+  // Another video can take over the player without the clip being stopped first
+  if (m_bPlayingMotion && g_application.CurrentFile() == m_motionClip)
+    CServiceBroker::GetAppComponents().GetComponent<CApplicationPlayer>()->ClosePlayer();
+}
+
+bool CGUIWindowSlideShow::IsShowingVideo() const
+{
+  // A reset slideshow has no current slide
+  if (m_iCurrentSlide < 0 || m_iCurrentSlide >= static_cast<int>(m_slides.size()))
+    return false;
+  // A video's thumbnail, or a moving photo, stays on screen until the clip has a picture to show
+  if (!IsVideo(*m_slides.at(m_iCurrentSlide)) && !m_bPlayingMotion)
+    return false;
+  const auto appPlayer = CServiceBroker::GetAppComponents().GetComponent<CApplicationPlayer>();
+  return appPlayer->IsRenderingVideo();
+}
+
+std::string CGUIWindowSlideShow::GetMotionClip(const CFileItem& item) const
+{
+  if (item.HasProperty("motionclip"))
+    return item.GetProperty("motionclip").asString();
+
+  std::unique_lock lock(m_motionClipsSection);
+  const auto clip = m_motionClips.find(item.GetDynPath());
+  return clip != m_motionClips.end() ? clip->second : "";
+}
+
+bool CGUIWindowSlideShow::ShowsHdr() const
+{
+  // A slideshow with videos in it stays out of HDR: the display would change mode, and go
+  // blank for a moment, on the way into and out of every video
+  return CServiceBroker::GetSettingsComponent()->GetSettings()->GetBool(
+             CSettings::SETTING_SLIDESHOW_HDRPICTURES) &&
+         m_Image[0]->SupportsHdr() && CServiceBroker::GetWinSystem()->IsHDRDisplay() &&
+         std::ranges::none_of(m_slides, [](const auto& slide) { return IsVideo(*slide); });
+}
+
+void CGUIWindowSlideShow::SetHdrOutput(bool hdr)
+{
+  if (hdr == m_hdrOutput)
+    return;
+
+  CWinSystemBase* winSystem = CServiceBroker::GetWinSystem();
+  if (hdr)
+  {
+    // Ask for the output a 10-bit PQ video would get
+    VideoPicture picture{};
+    picture.color_primaries = AVCOL_PRI_BT2020;
+    picture.color_transfer = AVCOL_TRC_SMPTE2084;
+    picture.color_space = AVCOL_SPC_BT2020_NCL;
+    picture.colorBits = 10;
+    picture.iWidth = static_cast<unsigned int>(winSystem->GetGfxContext().GetWidth());
+    picture.iHeight = static_cast<unsigned int>(winSystem->GetGfxContext().GetHeight());
+
+    // Describe the pictures as HDR10 mastered on a 1000-nit display, the brightest a gain map is
+    // drawn. Some displays stay in SDR when this is left empty.
+    picture.hasDisplayMetadata = true;
+    AVMasteringDisplayMetadata& display = picture.displayMetadata;
+    display.display_primaries[0][0] = av_make_q(708, 1000);
+    display.display_primaries[0][1] = av_make_q(292, 1000);
+    display.display_primaries[1][0] = av_make_q(170, 1000);
+    display.display_primaries[1][1] = av_make_q(797, 1000);
+    display.display_primaries[2][0] = av_make_q(131, 1000);
+    display.display_primaries[2][1] = av_make_q(46, 1000);
+    display.white_point[0] = av_make_q(3127, 10000);
+    display.white_point[1] = av_make_q(3290, 10000);
+    display.max_luminance = av_make_q(1000, 1);
+    display.min_luminance = av_make_q(5, 1000);
+    display.has_primaries = 1;
+    display.has_luminance = 1;
+    picture.hasLightMetadata = true;
+    picture.lightMetadata.MaxCLL = 1000;
+    picture.lightMetadata.MaxFALL = 400;
+
+    winSystem->SetVideoOutput(&picture);
+    winSystem->SetColorimetry(&picture);
+    if (winSystem->SetHDR(&picture) && winSystem->SetGuiCompositing(AVCOL_TRC_SMPTE2084))
+    {
+      CLog::Log(LOGINFO, "Slideshow: switched the display to HDR for HDR pictures");
+      m_hdrOutput = true;
+      MarkDirtyRegion();
+      return;
+    }
+
+    CLog::Log(LOGWARNING, "Slideshow: the display couldn't switch to HDR");
+    m_showHdr = false;
+  }
+
+  winSystem->SetGuiCompositing(0);
+  winSystem->SetHDR(nullptr);
+  winSystem->SetColorimetry(nullptr);
+  winSystem->SetVideoOutput(nullptr);
+  m_hdrOutput = false;
+  MarkDirtyRegion();
+}
+
 CSlideShowPic::DISPLAY_EFFECT CGUIWindowSlideShow::GetDisplayEffect(int iSlideNumber) const
 {
   if (m_bSlideShow && !m_bPause && !IsVideo(*m_slides.at(iSlideNumber)))
@@ -1275,7 +1586,10 @@ void CGUIWindowSlideShow::OnLoadPic(int iPic,
                                     int iSlideNumber,
                                     const std::string& strFileName,
                                     std::unique_ptr<CTexture> pTexture,
-                                    bool bFullSize)
+                                    bool bFullSize,
+                                    const std::string& motionClip,
+                                    std::unique_ptr<CTexture> gainMap,
+                                    const KODI::PICTURE::GainMapParams& gainMapParams)
 {
   if (pTexture)
   {
@@ -1286,9 +1600,17 @@ void CGUIWindowSlideShow::OnLoadPic(int iPic,
     }
     CLog::Log(LOGDEBUG, "Finished background loading slot {}, {}: {}", iPic, iSlideNumber,
               m_slides.at(iSlideNumber)->GetPath());
+    // Process() looks for the clip as soon as the picture is loaded
+    if (!motionClip.empty())
+    {
+      std::unique_lock lock(m_motionClipsSection);
+      m_motionClips[strFileName] = motionClip;
+    }
     m_Image[iPic]->SetOriginalSize(pTexture->GetOriginalWidth(), pTexture->GetOriginalHeight(),
                                    bFullSize);
     m_Image[iPic]->SetTexture(iSlideNumber, std::move(pTexture), GetDisplayEffect(iSlideNumber));
+    if (gainMap)
+      m_Image[iPic]->SetGainMap(std::move(gainMap), gainMapParams);
 
     m_Image[iPic]->m_bIsComic = false;
     if (URIUtils::IsInRAR(m_slides.at(m_iCurrentSlide)->GetPath()) || URIUtils::IsInZIP(m_slides.at(m_iCurrentSlide)->GetPath())) // move to top for cbr/cbz
@@ -1330,7 +1652,7 @@ void CGUIWindowSlideShow::Shuffle()
   m_iNextSlide = GetNextSlide();
   m_bShuffled = true;
 
-  AnnouncePropertyChanged("shuffled", true);
+  AnnounceShuffled();
 }
 
 int CGUIWindowSlideShow::NumSlides() const
@@ -1430,6 +1752,8 @@ void CGUIWindowSlideShow::AddItems(const std::string &strPath, path_set *recursi
   // fetch directory and sort accordingly
   if (!CDirectory::GetDirectory(strPath, items, viewState.GetExtensions(), DIR_FLAG_NO_FILE_DIRS))
     return;
+
+  KODI::PICTURE::GroupLivePhotos(items);
 
   items.Sort(method, order, sortAttributes);
 

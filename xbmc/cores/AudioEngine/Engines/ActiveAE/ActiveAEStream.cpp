@@ -195,16 +195,33 @@ double CActiveAEStream::CalcResampleRatio(double error)
   double clockspeed = 1.0;
   if (m_pClock)
   {
-    clockspeed = m_pClock->GetClockSpeed();
+    clockspeed = GetForwardClockSpeed();
     if (m_clockSpeed != clockspeed)
       m_resampleIntegral = 0;
     m_clockSpeed = clockspeed;
   }
 
-  double ret = 1.0 / clockspeed + proportional + m_resampleIntegral;
+  double ret = RatioForSpeed(clockspeed, proportional + m_resampleIntegral);
   //CLog::Log(LOGINFO,"----- error: {:f}, rr: {:f}, prop: {:f}, int: {:f}",
   //                    error, ret, proportional, m_resampleIntegral);
   return ret;
+}
+
+double CActiveAEStream::RatioForSpeed(double clockSpeed, double correction)
+{
+  // Correct the speed audio plays at rather than the ratio, its inverse, so corrections act the
+  // same at any clock speed. Catch up at no more than twice the clock speed.
+  return 1.0 / std::clamp(clockSpeed - correction, 0.5 * clockSpeed, 2.0 * clockSpeed);
+}
+
+double CActiveAEStream::GetForwardClockSpeed() const
+{
+  return ForwardSpeed(m_pClock ? m_pClock->GetClockSpeed() : 1.0);
+}
+
+double CActiveAEStream::ForwardSpeed(double clockSpeed)
+{
+  return clockSpeed > 0.0 ? clockSpeed : 1.0;
 }
 
 std::chrono::milliseconds CActiveAEStream::GetErrorInterval()
@@ -391,6 +408,11 @@ void CActiveAEStream::Pause()
   m_activeAE->PauseStream(this, true);
 }
 
+void CActiveAEStream::Hold()
+{
+  m_activeAE->HoldStream(this);
+}
+
 void CActiveAEStream::Resume()
 {
   m_activeAE->PauseStream(this, false);
@@ -476,6 +498,8 @@ void CActiveAEStream::Flush()
     m_currentBuffer = NULL;
     m_leftoverBytes = 0;
     m_activeAE->FlushStream(this);
+    // The engine resets the ratio on a flush, so a request for the old one has to get through
+    m_streamResampleRatio = 1.0;
     m_streamIsFlushed = true;
   }
 }
@@ -570,6 +594,11 @@ unsigned int CActiveAEStream::GetSampleRate() const
 enum AEDataFormat CActiveAEStream::GetDataFormat() const
 {
   return m_format.m_dataFormat;
+}
+
+bool CActiveAEStream::HasSinkFormatChanged() const
+{
+  return m_sinkFormatChanged;
 }
 
 void CActiveAEStream::RegisterAudioCallback(IAudioCallback* pCallback)
