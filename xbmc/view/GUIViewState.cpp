@@ -15,6 +15,7 @@
 #include "PlayListPlayer.h"
 #include "ServiceBroker.h"
 #include "URL.h"
+#include "Util.h"
 #include "ViewDatabase.h"
 #include "addons/Addon.h"
 #include "addons/AddonManager.h"
@@ -40,13 +41,11 @@
 #include "settings/SettingsComponent.h"
 #include "settings/lib/Setting.h"
 #include "utils/ContentNames.h"
+#include "utils/ItemProperties.h"
 #include "utils/URIUtils.h"
 #include "video/GUIViewStateVideo.h"
 #include "video/VideoUtils.h"
 #include "view/ViewState.h"
-
-#define PROPERTY_SORT_ORDER         "sort.order"
-#define PROPERTY_SORT_ASCENDING     "sort.ascending"
 
 using namespace KODI;
 using namespace ADDON;
@@ -83,6 +82,9 @@ CGUIViewState* CGUIViewState::GetViewState(int windowId, const CFileItemList& it
     if (items.GetContent() == MEDIA::CONTENT::SONGS ||
         items.GetContent() == MEDIA::CONTENT::ALBUMS || items.GetContent() == MEDIA::CONTENT::MIXED)
       return new CGUIViewStateMusicSmartPlaylist(items);
+    // The artists of an UPnP server are browsed like any other list of folders
+    else if (items.GetContent() == MEDIA::CONTENT::ARTISTS && !url.IsProtocol("upnp"))
+      return new CGUIViewStateMusicSmartPlaylist(items);
     else if (items.GetContent() == MEDIA::CONTENT::MUSICVIDEOS)
       return new CGUIViewStateVideoMusicVideos(items);
     else if (items.GetContent() == MEDIA::CONTENT::TVSHOWS)
@@ -108,7 +110,7 @@ CGUIViewState* CGUIViewState::GetViewState(int windowId, const CFileItemList& it
       return new CGUIViewStateMusicPlaylist(items);
   }
 
-  if (items.GetPath() == "special://musicplaylists/")
+  if (items.GetPath() == CUtil::PlaylistsPathOf(MediaSection::MUSIC))
     return new CGUIViewStateWindowMusicNav(items);
 
   if (url.IsProtocol("androidapp"))
@@ -558,19 +560,36 @@ void CGUIViewState::AddPlaylistOrder(const CFileItemList& items, const LABEL_MAS
   SortBy sortBy = SortBy::PLAYLIST_ORDER;
   int sortLabel = 559;
   SortOrder sortOrder = SortOrder::ASCENDING;
-  if (items.HasProperty(PROPERTY_SORT_ORDER))
+  if (items.HasProperty(ITEM::PROPERTY::SORT_ORDER))
   {
-    sortBy = static_cast<SortBy>(items.GetProperty(PROPERTY_SORT_ORDER).asInteger());
+    sortBy = static_cast<SortBy>(items.GetProperty(ITEM::PROPERTY::SORT_ORDER).asInteger());
     if (sortBy != SortBy::NONE)
     {
       sortLabel = SortUtils::GetSortLabel(sortBy);
-      sortOrder = items.GetProperty(PROPERTY_SORT_ASCENDING).asBoolean() ? SortOrder::ASCENDING
-                                                                         : SortOrder::DESCENDING;
+      sortOrder = items.GetProperty(ITEM::PROPERTY::SORT_ASCENDING).asBoolean()
+                      ? SortOrder::ASCENDING
+                      : SortOrder::DESCENDING;
     }
   }
 
   AddSortMethod(sortBy, sortLabel, label_masks, SortAttributeNone, sortOrder);
   SetSortMethod(sortBy, sortOrder);
+}
+
+SortBy CGUIViewState::GetPlaylistSortBy(const CFileItemList& items)
+{
+  if (!items.HasProperty(ITEM::PROPERTY::SORT_ORDER))
+    return SortBy::NONE;
+
+  return static_cast<SortBy>(items.GetProperty(ITEM::PROPERTY::SORT_ORDER).asInteger());
+}
+
+void CGUIViewState::AddRandomPlaylistOrder(const CFileItemList& items,
+                                           const LABEL_MASKS& label_masks)
+{
+  if ((PLAYLIST::IsSmartPlayList(items) || items.IsLibraryFolder()) &&
+      GetPlaylistSortBy(items) == SortBy::RANDOM)
+    AddPlaylistOrder(items, label_masks);
 }
 
 CGUIViewStateGeneral::CGUIViewStateGeneral(const CFileItemList& items) : CGUIViewState(items)

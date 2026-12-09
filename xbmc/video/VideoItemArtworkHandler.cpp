@@ -12,6 +12,7 @@
 #include "FileItemList.h"
 #include "MediaSource.h"
 #include "ServiceBroker.h"
+#include "Util.h"
 #include "filesystem/Directory.h"
 #include "imagefiles/ImageFileURL.h"
 #include "music/Artist.h"
@@ -25,6 +26,7 @@
 #include "utils/DefaultArt.h"
 #include "utils/FileExtensionProvider.h"
 #include "utils/FileUtils.h"
+#include "utils/ItemProperties.h"
 #include "utils/StringUtils.h"
 #include "utils/URIUtils.h"
 #include "utils/Variant.h"
@@ -34,8 +36,11 @@
 #include "video/VideoFileItemClassify.h"
 #include "video/VideoInfoScanner.h"
 #include "video/VideoInfoTag.h"
+#include "video/VideoLibrary.h"
 #include "video/VideoThumbLoader.h"
 #include "video/tags/VideoTagExtractionHelper.h"
+
+#include <optional>
 
 using namespace XFILE;
 using KODI::MEDIA::NameOf;
@@ -45,6 +50,76 @@ namespace KODI::VIDEO
 
 namespace
 {
+//! The art of a version (playlist) of a bluray, or of an episode of several in one file, named for
+//! it as a scan looks for it (index-00800-poster.jpg, Show-S01E01-thumb.jpg), or for a disc folder
+//! rip by its playlist or episode alone (00800-poster.jpg, S01E01-thumb.jpg)
+std::string GetOwnLocalArt(const CFileItem& item, const std::string& artType)
+{
+  if (!item.HasVideoInfoTag() || item.SkipLocalArt())
+    return {};
+
+  // A library item's path is the database's, and its file is its dynamic path
+  CFileItem fileItem{item};
+  fileItem.SetPath(item.GetDynPath());
+
+  const CVideoInfoTag& tag{*item.GetVideoInfoTag()};
+  ART::AdditionalIdentifiers identifiers;
+  std::string ownName;
+  if (tag.GetMediaType() == MEDIA::TYPE::EPISODE && tag.m_iSeason > -1 && tag.m_iEpisode > -1)
+  {
+    identifiers = ART::AdditionalIdentifiers::SEASON_AND_EPISODE;
+    ownName = StringUtils::Format("S{:02}E{:02}", tag.m_iSeason, tag.m_iEpisode);
+  }
+  else if (const int playlist{URIUtils::GetBlurayPlaylistFromPath(item.GetDynPath())};
+           playlist > -1 &&
+           (tag.GetMediaType() == MEDIA::TYPE::VIDEO_VERSION || tag.HasVideoVersions()))
+  {
+    fileItem.SetProperty(ITEM::PROPERTY::BLURAY_PLAYLIST, playlist);
+    identifiers = ART::AdditionalIdentifiers::PLAYLIST;
+    ownName = StringUtils::Format("{:05}", playlist);
+  }
+  else
+    return {};
+
+  bool useFolder{false};
+  const std::string base{ART::GetLocalArtBaseFilename(fileItem, useFolder, identifiers)};
+  if (useFolder)
+    return {};
+
+  // Matched as a scan matches them, the name by itself first so the prefixed one wins
+  ART::Artwork art;
+  if (URIUtils::HasExtension(base, ".bdmv|.ifo"))
+    ART::AddLocalItemArtwork(art, {artType},
+                             URIUtils::AddFileToFolder(URIUtils::GetDirectory(base),
+                                                       ownName + URIUtils::GetExtension(base)),
+                             false, true, false);
+  ART::AddLocalItemArtwork(art, {artType}, base, false, true, false);
+
+  const auto found{art.find(artType)};
+  return found != art.end() ? found->second : std::string{};
+}
+
+//! Whether the plain art beside a video is another's, so a scan takes none of it for the video: that
+//! of a disc an extra shares, such as a featurette on the movie's disc, or of a file or disc holding
+//! several episodes, as the export tells them apart
+bool IsPlainArtAnothers(const CFileItem& item)
+{
+  if (!item.HasVideoInfoTag())
+    return false;
+
+  const CVideoInfoTag& tag{*item.GetVideoInfoTag()};
+  if (CUtil::IsDiscPlaylistExtra(item.GetDynPath(), &tag))
+    return true;
+  if (tag.GetMediaType() != MEDIA::TYPE::EPISODE || tag.m_iIdShow < 0)
+    return false;
+
+  EpisodeFileMap episodes;
+  if (!LIBRARY::GetEpisodeMap(tag.m_iIdShow, episodes))
+    return false;
+  const std::string& file{item.GetDynPath()};
+  return episodes.count(URIUtils::IsBlurayPath(file) ? URIUtils::GetDiscFile(file) : file) > 1;
+}
+
 //-------------------------------------------------------------------------------------------------
 // CVideoItemArtworkHandler (Generic handler)
 //-------------------------------------------------------------------------------------------------
@@ -115,6 +190,12 @@ std::vector<std::string> CVideoItemArtworkHandler::GetRemoteArt() const
 
 std::string CVideoItemArtworkHandler::GetLocalArt() const
 {
+  if (std::string art{GetOwnLocalArt(*m_item, m_artType)}; !art.empty())
+    return art;
+
+  // As a scan, the plain art is offered only where it's the video's own
+  if (IsPlainArtAnothers(*m_item))
+    return {};
   return CVideoThumbLoader::GetLocalArt(*m_item, m_artType);
 }
 
@@ -201,22 +282,12 @@ std::string CVideoItemArtworkArtistHandler::GetCurrentArt() const
     return {};
   }
 
-  std::string currentArt;
-  const int idArtist = musicdb.GetArtistByName(m_item->GetLabel());
-  if (idArtist >= 0)
-    currentArt = musicdb.GetArtForItem(idArtist, MEDIA::TYPE::ARTIST, ART::TYPE::THUMB);
+  std::string currentArt{musicdb.GetArtistArtByName(m_item->GetLabel(), ART::TYPE::THUMB)};
 
   if (currentArt.empty())
   {
-    CVideoDatabase videodb;
-    if (!videodb.Open())
-    {
-      CLog::LogF(LOGERROR, "Cannot open video database!");
-      return {};
-    }
-
-    currentArt = videodb.GetArtForItem(m_item->GetVideoInfoTag()->m_iDbId,
-                                       m_item->GetVideoInfoTag()->m_type, ART::TYPE::THUMB);
+    currentArt = LIBRARY::GetArtForItem(m_item->GetVideoInfoTag()->m_iDbId,
+                                        m_item->GetVideoInfoTag()->m_type, ART::TYPE::THUMB);
   }
   return currentArt;
 }
@@ -307,15 +378,8 @@ public:
 
 std::string CVideoItemArtworkActorHandler::GetCurrentArt() const
 {
-  CVideoDatabase videodb;
-  if (!videodb.Open())
-  {
-    CLog::LogF(LOGERROR, "Cannot open video database!");
-    return {};
-  }
-
-  return videodb.GetArtForItem(m_item->GetVideoInfoTag()->m_iDbId,
-                               m_item->GetVideoInfoTag()->m_type, ART::TYPE::THUMB);
+  return LIBRARY::GetArtForItem(m_item->GetVideoInfoTag()->m_iDbId,
+                                m_item->GetVideoInfoTag()->m_type, ART::TYPE::THUMB);
 }
 
 std::string CVideoItemArtworkActorHandler::GetLocalArt() const
@@ -347,16 +411,9 @@ public:
 
 std::vector<std::string> CVideoItemArtworkSeasonHandler::GetRemoteArt() const
 {
-  CVideoDatabase videodb;
-  if (!videodb.Open())
-  {
-    CLog::LogF(LOGERROR, "Cannot open video database!");
-    return {};
-  }
-
   std::vector<std::string> remoteArt;
   CVideoInfoTag tag;
-  videodb.GetTvShowInfo("", tag, m_item->GetVideoInfoTag()->m_iIdShow);
+  LIBRARY::GetTvShowInfo("", tag, m_item->GetVideoInfoTag()->m_iIdShow);
   tag.m_strPictureURL.Parse();
   tag.m_strPictureURL.GetThumbUrls(remoteArt, m_artType, m_item->GetVideoInfoTag()->m_iSeason);
   return remoteArt;
@@ -385,18 +442,11 @@ public:
 
 std::vector<std::string> CVideoItemArtworkMovieSetHandler::GetRemoteArt() const
 {
-  CVideoDatabase videodb;
-  if (!videodb.Open())
-  {
-    CLog::LogF(LOGERROR, "Cannot open video database!");
-    return {};
-  }
-
   std::vector<std::string> remoteArt;
   const std::string baseDir =
       StringUtils::Format("{}{}", KODI::VIDEO::DB_PATH::MOVIE_SETS, m_item->GetVideoInfoTag()->m_iDbId);
   CFileItemList items;
-  if (videodb.GetMoviesNav(baseDir, items))
+  if (LIBRARY::GetMoviesNav(baseDir, items))
   {
     for (const auto& item : items)
     {
@@ -495,6 +545,11 @@ std::vector<std::string> CVideoItemArtworkFanartHandler::GetRemoteArt() const
 
 std::string CVideoItemArtworkFanartHandler::GetLocalArt() const
 {
+  if (std::string art{GetOwnLocalArt(*m_item, ART::TYPE::FANART)}; !art.empty())
+    return art;
+
+  if (IsPlainArtAnothers(*m_item))
+    return {};
   return ART::GetLocalFanart(*m_item);
 }
 
@@ -516,7 +571,7 @@ std::string CVideoItemArtworkFanartHandler::UpdateEmbeddedArt(const std::string&
       matchingTag = i;
   }
 
-  if (matchingTag != -1)
+  if (matchingTag == -1)
   {
     videoTag->m_fanart.AddFanart(art, "", "");
     matchingTag = currentTag;
@@ -532,16 +587,27 @@ std::string CVideoItemArtworkFanartHandler::UpdateRemoteArt(const std::vector<st
 {
   CVideoInfoTag* videoTag = m_item->GetVideoInfoTag();
 
-  CVideoDatabase videodb;
-  if (!videodb.Open())
+  // index counts the remote fanart GetRemoteArt() offered, which leaves out embedded fanart
+  std::optional<unsigned int> chosen;
+  for (unsigned int i = 0, remote = 0; i < videoTag->m_fanart.GetNumFanarts(); ++i)
   {
-    CLog::LogF(LOGERROR, "Cannot open video database!");
+    if (URIUtils::IsProtocol(videoTag->m_fanart.GetPreviewURL(i), "image"))
+      continue;
+    if (static_cast<int>(remote++) == index)
+    {
+      chosen = i;
+      break;
+    }
   }
-  else
-  {
-    videoTag->m_fanart.SetPrimaryFanart(index);
-    videodb.UpdateFanart(*m_item, m_item->GetVideoContentType());
-  }
+  if (!chosen)
+    return videoTag->m_fanart.GetImageURL();
+
+  LIBRARY::WithDatabase(
+      [this, videoTag, fanart = *chosen](CVideoDatabase& videodb)
+      {
+        videoTag->m_fanart.SetPrimaryFanart(fanart);
+        videodb.UpdateFanart(*m_item, m_item->GetVideoContentType());
+      });
   return videoTag->m_fanart.GetImageURL();
 }
 
@@ -562,7 +628,7 @@ std::unique_ptr<IVideoItemArtworkHandler> IVideoItemArtworkHandlerFactory::Creat
     artHandler = std::make_unique<CVideoItemArtworkFanartHandler>(item, artType);
   else if (mediaType == NameOf(MEDIA::TYPE::ARTIST))
     artHandler = std::make_unique<CVideoItemArtworkArtistHandler>(item, artType);
-  else if (mediaType == "actor")
+  else if (MEDIA::MediaTypeOf(mediaType) == MEDIA::TYPE::ACTOR)
     artHandler = std::make_unique<CVideoItemArtworkActorHandler>(item, artType);
   else if (mediaType == NameOf(MEDIA::TYPE::SEASON))
     artHandler = std::make_unique<CVideoItemArtworkSeasonHandler>(item, artType);

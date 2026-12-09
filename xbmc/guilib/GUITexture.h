@@ -14,6 +14,7 @@
 #include "guilib/AspectRatio.h"
 #include "utils/ColorUtils.h"
 #include "utils/Geometry.h"
+#include "windowing/GraphicContext.h"
 
 #include <functional>
 #include <optional>
@@ -64,6 +65,8 @@ using DrawQuadFunc = std::function<void(const CRect& coords,
                                         const float depth,
                                         const bool blending)>;
 
+using DrawStencilQuadFunc = std::function<void(const CRect& coords, const STENCIL_LAYER mask)>;
+
 class CGUITexture
 {
 public:
@@ -71,6 +74,9 @@ public:
 
   static void Register(const CreateGUITextureFunc& createFunction,
                        const DrawQuadFunc& drawQuadFunction);
+  static void Register(const CreateGUITextureFunc& createFunction,
+                       const DrawQuadFunc& drawQuadFunction,
+                       const DrawStencilQuadFunc& drawStencilQuadFunction);
   static void UnregisterDrawQuad();
 
   static CGUITexture* CreateTexture(
@@ -84,12 +90,24 @@ public:
    */
   static float SnapToPixel(float coord, bool subpixel);
 
+  /*! \brief Keep thin quads visible.
+   On each axis, a corner right of (or below) its diagonal opposite is pushed one pixel further
+   when no pixel centre lies between the two.
+   \param ux unsnapped screen x of the quad's four corners, in drawing order
+   \param uy unsnapped screen y of the corners
+   \param x snapped screen x of the corners, pushed in place
+   \param y snapped screen y of the corners, pushed in place
+   */
+  static void PushThinCorners(const float ux[4], const float uy[4], float x[4], float y[4]);
+
   static void DrawQuad(const CRect& coords,
                        KODI::UTILS::COLOR::Color color,
                        CTexture* texture = nullptr,
                        const CRect* texCoords = nullptr,
                        const float depth = 1.0,
                        const bool blending = true);
+
+  static void DrawStencilQuad(const CRect& coords, const STENCIL_LAYER mask);
 
   bool Process(unsigned int currentTime);
   void Render(int32_t depthOffset = 0, int32_t overrideDepth = -1);
@@ -262,4 +280,5 @@ private:
 
   static CreateGUITextureFunc m_createGUITextureFunc;
   static DrawQuadFunc m_drawQuadFunc;
+  static DrawStencilQuadFunc m_drawStencilQuadFunc;
 };

@@ -21,6 +21,7 @@
 #include "jobs/Job.h"
 #include "jobs/JobManager.h"
 #include "jobs/JobQueue.h"
+#include "settings/AdvancedSettings.h"
 #include "settings/Settings.h"
 #include "settings/SettingsComponent.h"
 #include "utils/ArtTypes.h"
@@ -32,6 +33,7 @@
 #include "utils/log.h"
 #include "video/VideoInfoScanner.h"
 #include "video/VideoInfoTag.h"
+#include "video/VideoManagerTypes.h"
 #include "video/VideoThumbLoader.h"
 
 #include <algorithm>
@@ -114,6 +116,8 @@ std::string ContentToMediaType(ContentType content, bool folder)
     using enum ContentType;
     case MOVIES:
       return NameOf(KODI::MEDIA::TYPE::MOVIE);
+    case MOVIE_VERSIONS:
+      return NameOf(KODI::MEDIA::TYPE::VIDEO_VERSION);
     case MUSICVIDEOS:
       return NameOf(KODI::MEDIA::TYPE::MUSIC_VIDEO);
     case TVSHOWS:
@@ -263,8 +267,8 @@ void CVideoInfoScannerArt::GetArtwork(CFileItem* pItem,
                                       UseRemoteArtWithLocalScraper useRemoteArt /* = yes */,
                                       const CFileItem* mediaItem /* = nullptr */) const
 {
-  int artLevel = CServiceBroker::GetSettingsComponent()->GetSettings()->GetInt(
-      CSettings::SETTING_VIDEOLIBRARY_ARTWORK_LEVEL);
+  const auto settings{CServiceBroker::GetSettingsComponent()->GetSettings()};
+  int artLevel = settings->GetInt(CSettings::SETTING_VIDEOLIBRARY_ARTWORK_LEVEL);
   if (artLevel == CSettings::VIDEOLIBRARY_ARTWORK_LEVEL_NONE)
     return;
 
@@ -306,24 +310,57 @@ void CVideoInfoScannerArt::GetArtwork(CFileItem* pItem,
       useFolder = false;
 
       std::string path;
+      bool isInFolder{bApplyToDir};
+      const int playlist{pItem->GetProperty(ITEM::PROPERTY::BLURAY_PLAYLIST).asInteger32(-1)};
       if (content == ContentType::TVSHOWS)
       {
+        const bool multipleEpisodes{pItem->GetProperty(MULTIPLE_EPISODES).asBoolean(false)};
         path = ART::GetLocalArtBaseFilename(*pItem, useFolder,
-                                            pItem->GetProperty(MULTIPLE_EPISODES).asBoolean(false)
+                                            multipleEpisodes
                                                 ? ART::AdditionalIdentifiers::SEASON_AND_EPISODE
                                                 : ART::AdditionalIdentifiers::NONE);
+        // The plain art beside a disc of several episodes can't say which episode it is for, but
+        // art named by the episode alone (S01E01-thumb.jpg) can, with index-S01E01- winning
+        if (multipleEpisodes && URIUtils::HasExtension(path, ".bdmv|.ifo"))
+        {
+          const CVideoInfoTag& tag{*pItem->GetVideoInfoTag()};
+          ART::AddLocalItemArtwork(
+              art, artTypes,
+              URIUtils::AddFileToFolder(URIUtils::GetDirectory(path),
+                                        StringUtils::Format("S{:02}E{:02}{}", tag.m_iSeason,
+                                                            tag.m_iEpisode,
+                                                            URIUtils::GetExtension(path))),
+              addAll, exactName, false);
+          isInFolder = false;
+        }
       }
       else if (content == ContentType::MOVIE_VERSIONS ||
-               (pItem->HasVideoVersions() &&
-                pItem->GetProperty(ITEM::PROPERTY::BLURAY_PLAYLIST).asInteger32(-1) > -1))
+               (pItem->HasVideoVersions() && playlist > -1))
       {
         // Add playlist identifier only when there are multiple versions of the movie on the same disc
         path =
             ART::GetLocalArtBaseFilename(*pItem, useFolder, ART::AdditionalIdentifiers::PLAYLIST);
+        if (playlist > -1)
+        {
+          // Each pass overrides the last, so the version's own art wins over plain folder art.
+          // Only a disc folder rip (index-00800.bdmv) has a folder to itself. An extra of the
+          // movie, such as a featurette, shows only its own art, as the plain art is the movie's.
+          const std::string directory{URIUtils::GetDirectory(path)};
+          const bool isDiscFolder{URIUtils::HasExtension(path, ".bdmv")};
+          const bool isExtra{movieDetails.GetAssetInfo().GetType() == VideoAssetType::EXTRA};
+          if (!isExtra && (bApplyToDir || isDiscFolder))
+            ART::AddLocalItemArtwork(art, artTypes, directory, addAll, exactName, true);
+          if (isDiscFolder)
+            ART::AddLocalItemArtwork(
+                art, artTypes,
+                URIUtils::AddFileToFolder(directory, StringUtils::Format("{:05}.bdmv", playlist)),
+                addAll, exactName, false);
+          isInFolder = false;
+        }
       }
       else
         path = ART::GetLocalArtBaseFilename(*pItem, useFolder);
-      ART::AddLocalItemArtwork(art, artTypes, path, addAll, exactName, bApplyToDir);
+      ART::AddLocalItemArtwork(art, artTypes, path, addAll, exactName, isInFolder);
     }
 
     if (moviePartOfSet)
@@ -388,8 +425,7 @@ void CVideoInfoScannerArt::GetArtwork(CFileItem* pItem,
   }
 
   if (!art.contains(ART::TYPE::THUMB) &&
-      CServiceBroker::GetSettingsComponent()->GetSettings()->GetBool(
-          CSettings::SETTING_MYVIDEOS_EXTRACTTHUMB) &&
+      settings->GetBool(CSettings::SETTING_MYVIDEOS_EXTRACTTHUMB) &&
       CVideoThumbLoader::CanExtractEmbeddedThumb(mediaItem ? *mediaItem : *pItem))
   {
     art[ART::TYPE::THUMB] = CVideoThumbLoader::GetEmbeddedThumbURL(mediaItem ? *mediaItem : *pItem);
@@ -407,8 +443,7 @@ void CVideoInfoScannerArt::GetArtwork(CFileItem* pItem,
   // show) is its own
   const std::string parentDir{pItem->IsFolder() ? pItem->GetPath()
                                                 : URIUtils::GetParentPath(pItem->GetPath())};
-  if (CServiceBroker::GetSettingsComponent()->GetSettings()->GetBool(
-          CSettings::SETTING_VIDEOLIBRARY_ACTORTHUMBS))
+  if (settings->GetBool(CSettings::SETTING_VIDEOLIBRARY_ACTORTHUMBS))
   {
     // .actors sits alongside the nfo, so for a disc folder it is in BDMV/VIDEO_TS
     const std::string mediaDir{URIUtils::IsOpticalMediaFile(pItem->GetPath())
@@ -472,7 +507,11 @@ void CVideoInfoScannerArt::GetSeasonThumbs(const CVideoInfoTag& show,
     }
     extensions.erase(std::remove(extensions.begin(), extensions.end(), '.'), extensions.end());
     std::shared_ptr<CRegExp> reg;
-    const std::string pattern = "season([0-9]+)(-[a-z0-9]+)?\\.(" + extensions + ")";
+    // The whole name, as the art for each season is matched: "season" in the case local art is
+    // matched in, the rest in any. The case is in the pattern, as the cache is keyed by it.
+    const auto advancedSettings{CServiceBroker::GetSettingsComponent()->GetAdvancedSettings()};
+    std::string pattern{advancedSettings->m_caseSensitiveLocalArtMatch ? "" : "(?i)"};
+    pattern += "^season([0-9]+)(?i:(-[a-z0-9]+)?\\.(" + extensions + "))$";
     if (!items.IsEmpty() && (reg = KODI::REGEXP::GetRegExp(pattern, cache)) != nullptr)
     {
       for (const auto& item : items)

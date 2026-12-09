@@ -73,6 +73,7 @@
 #include "video/VideoDatabase.h"
 #include "video/VideoFileItemClassify.h"
 #include "video/VideoInfoTag.h"
+#include "video/VideoLibrary.h"
 #include "video/VideoUtils.h"
 
 #include <cstdint>
@@ -639,9 +640,6 @@ void CFileItem::Archive(CArchive& ar)
 
 void CFileItem::Serialize(CVariant& value) const
 {
-  //! @todo Why is this commented out? The implementation exists but will never be called.
-  //CGUIListItem::Serialize(value["CGUIListItem"]);
-
   value["strPath"] = m_strPath;
   value["dateTime"] = (m_dateTime.IsValid()) ? m_dateTime.GetAsRFC1123DateTime() : "";
   value["lastmodified"] = m_dateTime.IsValid() ? m_dateTime.GetAsDBDateTime() : "";
@@ -1482,7 +1480,7 @@ void CFileItem::UpdateInfo(const CFileItem& item,
 
 void CFileItem::MergeInfo(const CFileItem& item)
 {
-  // TODO: Currently merge the metadata/art info is implemented for video case only
+  //! @todo Merging metadata/art is implemented for video only
   if (item.HasVideoInfoTag())
   {
     if (item.m_videoInfoTag)
@@ -2187,7 +2185,6 @@ bool CFileItem::LoadGameTag()
   if (HasGameInfoTag() && m_gameInfoTag->IsLoaded())
     return true;
 
-  //! @todo
   GetGameInfoTag();
 
   m_gameInfoTag->SetLoaded(true);
@@ -2263,15 +2260,8 @@ bool CFileItem::LoadDetails()
     if (HasVideoInfoTag())
       return true;
 
-    CVideoDatabase db;
-    if (!db.Open())
-    {
-      CLog::LogF(LOGERROR, "Error opening video database");
-      return false;
-    }
-
     auto tag{std::make_unique<CVideoInfoTag>()};
-    if (db.LoadVideoInfo(GetDynPath(), *tag))
+    if (VIDEO::LIBRARY::LoadVideoInfo(GetDynPath(), *tag))
     {
       const CFileItem loadedItem{*tag};
       UpdateInfo(loadedItem);
@@ -2290,15 +2280,8 @@ bool CFileItem::LoadDetails()
       const auto item{(*playlist)[0]};
       if (VIDEO::IsVideo(*item))
       {
-        CVideoDatabase db;
-        if (!db.Open())
-        {
-          CLog::LogF(LOGERROR, "Error opening video database");
-          return false;
-        }
-
         CVideoInfoTag tag;
-        if (db.LoadVideoInfo(GetDynPath(), tag))
+        if (VIDEO::LIBRARY::LoadVideoInfo(GetDynPath(), tag))
         {
           UpdateInfo(*item);
           *GetVideoInfoTag() = tag;

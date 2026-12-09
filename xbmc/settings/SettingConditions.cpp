@@ -27,6 +27,12 @@
 #include "utils/StringUtils.h"
 #include "windowing/WinSystem.h"
 
+#ifdef TARGET_WASM
+#include "platform/wasm/MseBridge.h"
+#include "platform/wasm/TizenEmss.h"
+#include "platform/wasm/network/TizenSockets.h"
+#endif
+
 namespace
 {
 bool AddonHasSettings(const std::string& condition,
@@ -380,7 +386,10 @@ void CSettingConditions::Initialize()
   m_simpleConditions.emplace("has_time_server");
 #endif
 #ifdef HAS_WEB_SERVER
-  m_simpleConditions.emplace("has_web_server");
+#ifdef TARGET_WASM
+  if (kodi_wasm_has_sockets())
+#endif
+    m_simpleConditions.emplace("has_web_server");
 #endif
 #ifdef HAS_FILESYSTEM_SMB
   m_simpleConditions.emplace("has_filesystem_smb");
@@ -415,6 +424,10 @@ void CSettingConditions::Initialize()
 #endif
 #ifdef TARGET_WASM
   m_simpleConditions.emplace("have_wasm");
+  // Samsung TVs choose between the TV's own player and MSE for each file, so the setting
+  // does not apply there.
+  if (mse_available() && !tizen_emss_available())
+    m_simpleConditions.emplace("has_browser_video_player");
 #endif
 #if defined(TARGET_WINDOWS)
   m_simpleConditions.emplace("has_dx");

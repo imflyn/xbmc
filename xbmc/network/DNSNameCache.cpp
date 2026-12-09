@@ -8,7 +8,7 @@
 
 #include "DNSNameCache.h"
 
-#include "network/Network.h"
+#include "network/NetworkUtils.h"
 #include "utils/log.h"
 
 #include <cstdint>
@@ -31,6 +31,8 @@
 #if defined(TARGET_FREEBSD)
 #include <sys/socket.h>
 #endif
+
+using namespace KODI;
 
 namespace
 {
@@ -82,7 +84,7 @@ std::string KODI::NETWORK::SelectDNSAddress(const addrinfo* results)
   std::string fallback;
   for (const addrinfo* info = results; info; info = info->ai_next)
   {
-    std::string address = CNetworkBase::GetIpStr(info->ai_addr);
+    std::string address = NETWORK::GetIpStr(info->ai_addr);
     if (address.empty())
       continue;
 
@@ -187,8 +189,7 @@ void CDNSNameCache::Add(const std::string& strHostName, const std::string& strIp
 void CDNSNameCache::AddPermanent(const std::string& strHostName, const std::string& strIpAddress)
 {
   std::lock_guard lock(m_critical);
-  m_hostToIp.emplace(std::piecewise_construct, std::forward_as_tuple(strHostName),
-                     std::forward_as_tuple(strIpAddress, std::nullopt));
+  m_hostToIp.insert_or_assign(strHostName, CacheEntry(strIpAddress, std::nullopt));
 }
 
 CDNSNameCache::CacheEntry::CacheEntry(

@@ -110,9 +110,6 @@ ContentAspectSet ContentAspectsOf(const EffectiveGeometry& geometry);
 //! \brief The part of \p geometry a render path reads.
 RenderGeometry RenderGeometryOf(const EffectiveGeometry& geometry);
 
-//! \brief Whether \p reading may be served over \p served. Live readings only ever widen.
-bool LiveReadingWidens(float reading, float served);
-
 //! \brief The part of \p dest showing content, \p source being the coded region drawn into it.
 CRect PictureOnScreen(const RenderGeometry& geometry, const CRect& source, const CRect& dest);
 
@@ -140,6 +137,14 @@ struct GeometryInputs
   ContentGeometryLookup cached;
   CombinedGeometry live; //!< a playback reading, which outranks the cache when present
   bool hasLive{false};
+
+  //! \brief What the stream's pixel aspect is multiplied by while the live reading is in force,
+  //! which read the frame as the other SD shape. 1 when the stream's flag held.
+  float liveFrameCorrection{1.0f};
+
+  //! \brief The user's pixel ratio the live reading was judged through. Only the judging takes
+  //! it, as the renderer applies it to the picture.
+  float livePixelRatio{1.0f};
 
   VariableGeometryPolicy policy{VariableGeometryPolicy::Envelope};
 };

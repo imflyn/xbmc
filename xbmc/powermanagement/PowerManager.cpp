@@ -25,6 +25,7 @@
 #include "guilib/GUIComponent.h"
 #include "guilib/GUIWindowManager.h"
 #include "interfaces/AnnouncementManager.h"
+#include "jobs/JobManager.h"
 #include "network/Network.h"
 #include "pvr/PVRManager.h"
 #include "resources/LocalizeStrings.h"
@@ -40,6 +41,10 @@
 
 #if defined(TARGET_DARWIN_OSX) || defined(TARGET_WINDOWS)
 #include "windowing/WinSystem.h"
+#endif
+
+#if defined(TARGET_POSIX) && defined(HAS_FILESYSTEM_SMB)
+#include "platform/posix/filesystem/SMBFile.h"
 #endif
 
 #include <list>
@@ -145,7 +150,8 @@ bool CPowerManager::Reboot()
 
   if (success)
   {
-    CServiceBroker::GetAnnouncementManager()->Announce(ANNOUNCEMENT::System, "OnRestart");
+    CServiceBroker::GetAnnouncementManager()->Announce(
+        ANNOUNCEMENT::SystemEvent{ANNOUNCEMENT::EVENT::SYSTEM::Restart{}});
 
     CGUIDialogBusyNoCancel* dialog =
         CServiceBroker::GetGUI()->GetWindowManager().GetWindow<CGUIDialogBusyNoCancel>(
@@ -192,7 +198,8 @@ void CPowerManager::ProcessEvents()
 
 void CPowerManager::OnSleep()
 {
-  CServiceBroker::GetAnnouncementManager()->Announce(ANNOUNCEMENT::System, "OnSleep");
+  CServiceBroker::GetAnnouncementManager()->Announce(
+      ANNOUNCEMENT::SystemEvent{ANNOUNCEMENT::EVENT::SYSTEM::Sleep{}});
 
   CGUIDialogBusyNoCancel* dialog =
       CServiceBroker::GetGUI()->GetWindowManager().GetWindow<CGUIDialogBusyNoCancel>(
@@ -219,6 +226,15 @@ void CPowerManager::OnSleep()
 void CPowerManager::OnWake()
 {
   CLog::Log(LOGINFO, "{}: Running resume jobs", __FUNCTION__);
+
+#if defined(TARGET_POSIX) && defined(HAS_FILESYSTEM_SMB)
+  // OnSleep() closed them, but a scan may have gone on making SMB connections while the device
+  // slept, which died with the network: calls after waking get new ones rather than wait for the
+  // first call on each to time out. Before waiting for the network, as calls go on meanwhile, and
+  // on a job, as a checkout making a context holds the pool's lock while it waits for its turn
+  // behind a call, which on a connection that died lasts until the call times out.
+  CServiceBroker::GetJobManager()->Submit([] { smb.Reset(); }, CJob::PRIORITY_DEDICATED);
+#endif
 
   CServiceBroker::GetNetwork().WaitForNet();
 
@@ -252,7 +268,8 @@ void CPowerManager::OnWake()
   CServiceBroker::GetPVRManager().OnWake();
   RestorePlayerState();
 
-  CServiceBroker::GetAnnouncementManager()->Announce(ANNOUNCEMENT::System, "OnWake");
+  CServiceBroker::GetAnnouncementManager()->Announce(
+      ANNOUNCEMENT::SystemEvent{ANNOUNCEMENT::EVENT::SYSTEM::Wake{}});
 }
 
 void CPowerManager::OnLowBattery()
@@ -263,7 +280,8 @@ void CPowerManager::OnLowBattery()
       CGUIDialogKaiToast::Warning,
       CServiceBroker::GetResourcesComponent().GetLocalizeStrings().Get(13050), "");
 
-  CServiceBroker::GetAnnouncementManager()->Announce(ANNOUNCEMENT::System, "OnLowBattery");
+  CServiceBroker::GetAnnouncementManager()->Announce(
+      ANNOUNCEMENT::SystemEvent{ANNOUNCEMENT::EVENT::SYSTEM::LowBattery{}});
 }
 
 void CPowerManager::StorePlayerState()

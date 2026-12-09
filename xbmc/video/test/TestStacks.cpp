@@ -10,23 +10,33 @@
 #include "FileItemList.h"
 #include "ServiceBroker.h"
 #include "URL.h"
+#include "Util.h"
+#include "application/ApplicationPlayerCallback.h"
 #include "application/ApplicationStackHelper.h"
 #include "cores/IPlayer.h"
 #include "filesystem/Directory.h"
 #include "filesystem/StackDirectory.h"
+#include "platform/Filesystem.h"
 #include "settings/AdvancedSettings.h"
 #include "settings/SettingsComponent.h"
 #include "test/TestUtils.h"
 #include "utils/RegExp.h"
 #include "utils/URIUtils.h"
+#include "video/Bookmark.h"
 #include "video/VideoFileItemClassify.h"
+#include "video/VideoUtils.h"
 
+#include <chrono>
+#include <fstream>
+#include <memory>
 #include <string>
+#include <system_error>
 #include <vector>
 
 #include <gtest/gtest.h>
 
 using namespace XFILE;
+using namespace std::chrono_literals;
 
 using ::testing::Test;
 using ::testing::ValuesIn;
@@ -54,7 +64,35 @@ class TestStacks : public ::testing::Test
 {
 protected:
   TestStacks() = default;
-  ~TestStacks() override = default;
+  ~TestStacks() override
+  {
+    // Put back the stack expressions a test may have changed
+    m_advancedSettings->m_folderStackRegExps = m_folderStackRegExps;
+    m_advancedSettings->m_videoStackRegExps = m_videoStackRegExps;
+
+    if (!m_folder.empty())
+      CDirectory::RemoveRecursive(m_folder);
+  }
+
+  //! Makes the files named, and the folders they are in, in a new folder of the test's own
+  const std::string& MakeFolder(const std::vector<std::string>& files)
+  {
+    std::error_code ec;
+    m_folder = KODI::PLATFORM::FILESYSTEM::create_temp_directory(ec);
+    for (const auto& file : files)
+    {
+      const std::string path{URIUtils::AddFileToFolder(m_folder, file)};
+      CUtil::CreateDirectoryEx(URIUtils::GetDirectory(path));
+      std::ofstream stream{path};
+    }
+    return m_folder;
+  }
+
+  std::string m_folder;
+  const std::shared_ptr<CAdvancedSettings> m_advancedSettings{
+      CServiceBroker::GetSettingsComponent()->GetAdvancedSettings()};
+  const std::vector<CRegExp> m_folderStackRegExps{m_advancedSettings->m_folderStackRegExps};
+  const std::vector<CRegExp> m_videoStackRegExps{m_advancedSettings->m_videoStackRegExps};
 };
 
 TEST_F(TestStacks, TestMovieFilesStackFilesAB)
@@ -131,6 +169,121 @@ TEST_F(TestStacks, TestStackPartToPlayIsVideo)
   stackHelper.GetStackPartAndOptions(part, options, true);
   EXPECT_FALSE(part.IsStack());
   EXPECT_TRUE(part.HasVideoInfoTag());
+}
+
+TEST_F(TestStacks, TestChosenDiscStackPartWithoutTimes)
+{
+  // Disc image stack parts have no times until played, so the part number selects the part
+  const std::string movieFolder =
+      XBMC_REF_FILE_PATH("xbmc/video/test/testdata/moviestack_dvdiso/Movie_(2001)");
+  CFileItemList items;
+  CDirectory::GetDirectory(movieFolder, items, VIDEO_EXTENSIONS, DIR_FLAG_DEFAULTS);
+  items.Stack();
+  ASSERT_EQ(items.Size(), 1);
+  ASSERT_TRUE(items.Get(0)->IsStack());
+
+  CApplicationStackHelper stackHelper;
+  ASSERT_TRUE(stackHelper.InitializeStack(*items.Get(0)));
+  ASSERT_EQ(stackHelper.GetKnownStackParts(), 0);
+
+  std::vector<std::string> paths;
+  CStackDirectory::GetPaths(items.Get(0)->GetDynPath(), paths);
+  ASSERT_EQ(paths.size(), 2);
+
+  CFileItem part{*items.Get(0)};
+  part.SetStartPartNumber(2);
+  part.SetStartOffset(0);
+  CPlayerOptions options;
+  stackHelper.GetStackPartAndOptions(part, options, false);
+  EXPECT_EQ(stackHelper.GetCurrentPartNumber(), 1);
+  EXPECT_EQ(part.GetPath(), paths[1]);
+  EXPECT_EQ(options.starttime, 0.0);
+}
+
+TEST_F(TestStacks, TestDiscStackPartLeftBySeekKeepsItsPosition)
+{
+  const std::string movieFolder =
+      XBMC_REF_FILE_PATH("xbmc/video/test/testdata/moviestack_dvdiso/Movie_(2001)");
+  CFileItemList items;
+  CDirectory::GetDirectory(movieFolder, items, VIDEO_EXTENSIONS, DIR_FLAG_DEFAULTS);
+  items.Stack();
+  ASSERT_EQ(items.Size(), 1);
+
+  const auto stackHelper{std::make_shared<CApplicationStackHelper>()};
+  ASSERT_TRUE(stackHelper->InitializeStack(*items.Get(0)));
+
+  std::vector<std::string> paths;
+  CStackDirectory::GetPaths(items.Get(0)->GetDynPath(), paths);
+  ASSERT_EQ(paths.size(), 2);
+  const CFileItem part1{paths[0], false};
+  const CFileItem part2{paths[1], false};
+
+  // Both parts played in order, 600s each
+  stackHelper->IncreaseKnownStackParts();
+  stackHelper->IncreaseKnownStackParts();
+  stackHelper->SetStackPartStartTime(part2, 600s);
+  stackHelper->SetStackTotalTime(1200s);
+
+  // The part sought to is already current when the part left is closed
+  stackHelper->SetSeekingParts(true);
+  CBookmark bookmark;
+
+  // Seek back from the last part
+  stackHelper->SetStackPartAsCurrent(0);
+  bookmark.timeInSeconds = 300.0;
+  bookmark.totalTimeInSeconds = 600.0;
+  EXPECT_TRUE(KODI::APPLICATION::UpdateDiscStackBookmark(bookmark, part2, stackHelper));
+  EXPECT_FALSE(KODI::VIDEO::UTILS::GetNextPartFromBookmark(bookmark));
+  EXPECT_EQ(bookmark.timeInSeconds, 900.0);
+  EXPECT_EQ(bookmark.totalTimeInSeconds, 1200.0);
+
+  // Seek into the last part from near the end of the first
+  stackHelper->SetStackPartAsCurrent(1);
+  bookmark.Reset();
+  bookmark.timeInSeconds = 590.0;
+  bookmark.totalTimeInSeconds = 600.0;
+  EXPECT_TRUE(KODI::APPLICATION::UpdateDiscStackBookmark(bookmark, part1, stackHelper));
+  EXPECT_EQ(bookmark.timeInSeconds, 590.0);
+  EXPECT_EQ(bookmark.totalTimeInSeconds, 1200.0);
+
+  // Without a seek, the end of the last part finishes the stack
+  stackHelper->SetSeekingParts(false);
+  bookmark.Reset();
+  bookmark.timeInSeconds = 599.0;
+  bookmark.totalTimeInSeconds = 600.0;
+  EXPECT_TRUE(KODI::APPLICATION::UpdateDiscStackBookmark(bookmark, part2, stackHelper));
+  EXPECT_EQ(bookmark.timeInSeconds, -1.0);
+}
+
+TEST_F(TestStacks, TestPartlyTimedDiscStack)
+{
+  const std::string movieFolder =
+      XBMC_REF_FILE_PATH("xbmc/video/test/testdata/moviestack_dvdiso/Movie_(2001)");
+  CFileItemList items;
+  CDirectory::GetDirectory(movieFolder, items, VIDEO_EXTENSIONS, DIR_FLAG_DEFAULTS);
+  items.Stack();
+  ASSERT_EQ(items.Size(), 1);
+
+  const auto stackHelper{std::make_shared<CApplicationStackHelper>()};
+  ASSERT_TRUE(stackHelper->InitializeStack(*items.Get(0)));
+
+  std::vector<std::string> paths;
+  CStackDirectory::GetPaths(items.Get(0)->GetDynPath(), paths);
+  ASSERT_EQ(paths.size(), 2);
+  const CFileItem part1{paths[0], false};
+
+  // Only the first part played, so the stack total time ends with it
+  stackHelper->IncreaseKnownStackParts();
+  stackHelper->SetStackTotalTime(600s);
+  EXPECT_TRUE(KODI::APPLICATION::IsPartlyTimedDiscStack(part1, stackHelper));
+
+  stackHelper->IncreaseKnownStackParts();
+  stackHelper->SetStackTotalTime(1200s);
+  EXPECT_FALSE(KODI::APPLICATION::IsPartlyTimedDiscStack(part1, stackHelper));
+
+  // Not part of the stack
+  EXPECT_FALSE(KODI::APPLICATION::IsPartlyTimedDiscStack(
+      CFileItem{movieFolder + "/other.iso", false}, stackHelper));
 }
 
 TEST_F(TestStacks, TestMovieFilesStackBlurayIso)
@@ -221,6 +374,56 @@ TEST_F(TestStacks, TestFolderStacksIgnoreAnyFurtherCapturesOfTheirExpression)
   EXPECT_EQ(items.Size(), 1);
 
   advancedSettings->m_folderStackRegExps = folderStackRegExps;
+}
+
+TEST_F(TestStacks, TestOneVolumeWithOtherSeparatorsIsNotAnotherPart)
+{
+  // "cd1" and "-cd1" are the same part twice, so the files are not a stack of three parts
+  EXPECT_EQ(SizeAfterStacking({"Movie cd1.mkv", "Movie-cd1.mkv", "Movie cd2.mkv"}), 3);
+}
+
+TEST_F(TestStacks, TestFilesStackWithoutFolderExpressions)
+{
+  // An empty <folderstacking> stops folder stacking, not file stacking
+  m_advancedSettings->m_folderStackRegExps.clear();
+
+  EXPECT_EQ(SizeAfterStacking({"Movie part1.mkv", "Movie part2.mkv"}), 1);
+}
+
+TEST_F(TestStacks, TestFoldersStackWithoutFileExpressions)
+{
+  // An empty <moviestacking> stops file stacking, not folder stacking
+  m_advancedSettings->m_videoStackRegExps.clear();
+
+  const std::string movieFolder{
+      XBMC_REF_FILE_PATH("xbmc/video/test/testdata/moviestack_subfolder_parts/Movie_(2001)")};
+  CFileItemList items;
+  CDirectory::GetDirectory(movieFolder, items, "", DIR_FLAG_DEFAULTS);
+  ASSERT_EQ(items.Size(), 3);
+
+  items.Stack();
+  ASSERT_EQ(items.Size(), 1);
+  EXPECT_TRUE(items.Get(0)->IsStack());
+}
+
+TEST_F(TestStacks, TestFolderStackPartIsItsFileNotASubfolder)
+{
+  // A part's folder may hold a folder as well as its video, here one that is listed first where
+  // a listing is sorted
+  const std::string folder{
+      MakeFolder({"Movie CD1/Subs/Video.srt", "Movie CD1/Video.mkv", "Movie CD2/Video.mkv"})};
+  CFileItemList items;
+  CDirectory::GetDirectory(folder, items, "", DIR_FLAG_DEFAULTS);
+  ASSERT_EQ(items.Size(), 2);
+
+  items.Stack();
+  ASSERT_EQ(items.Size(), 1);
+
+  std::vector<std::string> paths;
+  CStackDirectory::GetPaths(items.Get(0)->GetPath(), paths);
+  EXPECT_EQ(paths,
+            (std::vector<std::string>{URIUtils::AddFileToFolder(folder, "Movie CD1/Video.mkv"),
+                                      URIUtils::AddFileToFolder(folder, "Movie CD2/Video.mkv")}));
 }
 
 TEST_F(TestStacks, TestLoneFolderStackPartStaysAFolder)

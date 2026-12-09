@@ -37,13 +37,20 @@ int64_t CurrentHostCounter(void)
   return( (int64_t)PerformanceCount.QuadPart );
 #else
   struct timespec now = {};
-#if defined(TARGET_ANDROID) || defined(TARGET_WASM)
+#if !defined(CLOCK_MONOTONIC_RAW) || defined(TARGET_ANDROID) || defined(TARGET_WASM)
   clock_gettime(CLOCK_MONOTONIC, &now);
 #else
   clock_gettime(CLOCK_MONOTONIC_RAW, &now);
 #endif
   return ((int64_t)now.tv_sec * 1000000000L) + now.tv_nsec;
 #endif
+}
+
+int64_t CTimeUtils::MonotonicMs()
+{
+  return std::chrono::duration_cast<std::chrono::milliseconds>(
+             std::chrono::steady_clock::now().time_since_epoch())
+      .count();
 }
 
 int64_t CurrentHostFrequency(void)

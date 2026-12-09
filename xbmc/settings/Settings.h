@@ -113,7 +113,7 @@ public:
   static constexpr auto SETTING_VIDEOPLAYER_MAX_SMOOTH_FF_SPEED = "videoplayer.maxsmoothff";
   static constexpr auto SETTING_VIDEOPLAYER_ADJUSTREFRESHRATE = "videoplayer.adjustrefreshrate";
   static constexpr auto SETTING_VIDEOPLAYER_USEDISPLAYASCLOCK = "videoplayer.usedisplayasclock";
-  static constexpr auto SETTING_VIDEOPLAYER_ERRORINASPECT = "videoplayer.errorinaspect";
+  static constexpr auto SETTING_VIDEOPLAYER_STRETCHTOFILL = "videoplayer.stretchtofill";
   static constexpr auto SETTING_VIDEOPLAYER_STRETCH43 = "videoplayer.stretch43";
   static constexpr auto SETTING_VIDEOPLAYER_TELETEXTENABLED = "videoplayer.teletextenabled";
   static constexpr auto SETTING_VIDEOPLAYER_TELETEXTSCALE = "videoplayer.teletextscale";
@@ -142,6 +142,7 @@ public:
   static constexpr auto SETTING_VIDEOPLAYER_USEPRIMEDECODER = "videoplayer.useprimedecoder";
   static constexpr auto SETTING_VIDEOPLAYER_USEPRIMERENDERER = "videoplayer.useprimerenderer";
   static constexpr auto SETTING_VIDEOPLAYER_USESTARFISHDECODER = "videoplayer.usestarfishdecoder";
+  static constexpr auto SETTING_VIDEOPLAYER_USEBROWSERPLAYER = "videoplayer.usebrowserplayer";
   static constexpr auto SETTING_VIDEOPLAYER_USESTAGEFRIGHT = "videoplayer.usestagefright";
   static constexpr auto SETTING_VIDEOPLAYER_LIMITGUIUPDATE = "videoplayer.limitguiupdate";
   static constexpr auto SETTING_VIDEOPLAYER_SUPPORTMVC = "videoplayer.supportmvc";
@@ -166,6 +167,8 @@ public:
   static constexpr auto SETTING_SUBTITLES_CAPTIONSALIGN = "subtitles.captionsalign";
   static constexpr auto SETTING_SUBTITLES_CAPTIONSIMPAIRED = "subtitles.captionsimpaired";
   static constexpr auto SETTING_SUBTITLES_ALIGN = "subtitles.align";
+  static constexpr auto SETTING_SUBTITLES_ALIGNTOCONTENT = "subtitles.aligntocontent";
+  static constexpr auto SETTING_SUBTITLES_KEEPASSPOSITIONS = "subtitles.keepasspositions";
   static constexpr auto SETTING_SUBTITLES_STEREOSCOPICDEPTH = "subtitles.stereoscopicdepth";
   static constexpr auto SETTING_SUBTITLES_FONTNAME = "subtitles.fontname";
   static constexpr auto SETTING_SUBTITLES_FONTSIZE = "subtitles.fontsize";
@@ -339,6 +342,7 @@ public:
   static constexpr auto SETTING_SLIDESHOW_SHUFFLE = "slideshow.shuffle";
   static constexpr auto SETTING_SLIDESHOW_HIGHQUALITYDOWNSCALING =
       "slideshow.highqualitydownscaling";
+  static constexpr auto SETTING_SLIDESHOW_HDRPICTURES = "slideshow.hdrpictures";
   static constexpr auto SETTING_WEATHER_CURRENTLOCATION = "weather.currentlocation";
   static constexpr auto SETTING_WEATHER_ADDON = "weather.addon";
   static constexpr auto SETTING_WEATHER_ADDONSETTINGS = "weather.addonsettings";
@@ -380,6 +384,42 @@ public:
   static constexpr auto SETTING_SMB_LEGACYSECURITY = "smb.legacysecurity";
   static constexpr auto SETTING_SMB_CHUNKSIZE = "smb.chunksize";
   static constexpr auto SETTING_SERVICES_WSDISCOVERY = "services.wsdiscovery";
+  static constexpr auto SETTING_VIDEOSCREEN_VARIABLECONTENTGEOMETRY =
+      "videoscreen.variablecontentgeometry";
+  static constexpr auto SETTING_VIDEOSCREEN_CONTENTGEOMETRYSAMPLES =
+      "videoscreen.contentgeometrysamples";
+  static constexpr auto SETTING_VIDEOSCREEN_CONTENTGEOMETRYLEADIN =
+      "videoscreen.contentgeometryleadin";
+  static constexpr auto SETTING_VIDEOSCREEN_CONTENTGEOMETRYLEADOUT =
+      "videoscreen.contentgeometryleadout";
+  static constexpr auto SETTING_VIDEOSCREEN_LIVECONTENTGEOMETRY = "videoscreen.livecontentgeometry";
+  static constexpr auto SETTING_VIDEOSCREEN_LIVEGEOMETRYNARROW = "videoscreen.livegeometrynarrow";
+  static constexpr auto SETTING_VIDEOSCREEN_SCREENALIGNMENT = "videoscreen.screenalignment";
+
+  //! \brief The same tool as SETTING_VIDEOSCREEN_SCREENALIGNMENT, reached from the calibration
+  //! group.
+  static constexpr auto SETTING_VIDEOSCREEN_CALIBRATIONALIGNMENT =
+      "videoscreen.calibrationalignment";
+  static constexpr auto SETTING_VIDEOSCREEN_RASTERASPECT = "videoscreen.rasteraspect";
+  static constexpr auto SETTING_VIDEOSCREEN_GUIKEEPSHAPE = "videoscreen.guikeepshape";
+  static constexpr auto SETTING_VIDEOSCREEN_GUISURROUND = "videoscreen.guisurround";
+  static constexpr auto SETTING_VIDEOSCREEN_GUISURROUNDCOLOUR = "videoscreen.guisurroundcolour";
+  static constexpr auto SETTING_VIDEOSCREEN_GUISURROUNDIMAGE = "videoscreen.guisurroundimage";
+  //! \brief The values of SETTING_VIDEOSCREEN_GUISURROUND
+  enum class GuiSurround
+  {
+    SKIN = 0, //!< the skin's own declaration, black when it has none
+    COLOUR = 1,
+    IMAGE = 2,
+    REPORT_SHAPE = 3, //!< nothing drawn; the room is told the interface's shape
+  };
+  static constexpr auto SETTING_VIDEOSCREEN_OSDPLAYING = "videoscreen.osdplaying";
+  static constexpr auto SETTING_VIDEOSCREEN_EXTRACTCONTENTGEOMETRY =
+      "videoscreen.extractcontentgeometry";
+  static constexpr auto SETTING_VIDEOSCREEN_CONTENTGEOMETRYONSCAN =
+      "videoscreen.contentgeometryonscan";
+  static constexpr auto SETTING_VIDEOSCREEN_SCANCONTENTGEOMETRY = "videoscreen.scancontentgeometry";
+
   static constexpr auto SETTING_VIDEOSCREEN_MONITOR = "videoscreen.monitor";
   static constexpr auto SETTING_VIDEOSCREEN_SCREEN = "videoscreen.screen";
   static constexpr auto SETTING_VIDEOSCREEN_WHITELIST = "videoscreen.whitelist";
@@ -394,7 +434,6 @@ public:
   static constexpr auto SETTING_VIDEOSCREEN_3DLUT = "videoscreen.cms3dlut";
   static constexpr auto SETTING_VIDEOSCREEN_DISPLAYPROFILE = "videoscreen.displayprofile";
   static constexpr auto SETTING_VIDEOSCREEN_GUICALIBRATION = "videoscreen.guicalibration";
-  static constexpr auto SETTING_VIDEOSCREEN_TESTPATTERN = "videoscreen.testpattern";
   static constexpr auto SETTING_VIDEOSCREEN_LIMITEDRANGE = "videoscreen.limitedrange";
   static constexpr auto SETTING_VIDEOSCREEN_FRAMEPACKING = "videoscreen.framepacking";
   static constexpr auto SETTING_VIDEOSCREEN_10BITSURFACES = "videoscreen.10bitsurfaces";
@@ -415,6 +454,7 @@ public:
   static constexpr auto SETTING_AUDIOOUTPUT_ATEMPOTHRESHOLD = "audiooutput.atempothreshold";
   static constexpr auto SETTING_AUDIOOUTPUT_STREAMSILENCE = "audiooutput.streamsilence";
   static constexpr auto SETTING_AUDIOOUTPUT_STREAMNOISE = "audiooutput.streamnoise";
+  static constexpr auto SETTING_AUDIOOUTPUT_DELAYFORMATCHANGE = "audiooutput.delayformatchange";
   static constexpr auto SETTING_AUDIOOUTPUT_MIXSUBLEVEL = "audiooutput.mixsublevel";
   static constexpr auto SETTING_AUDIOOUTPUT_GUISOUNDMODE = "audiooutput.guisoundmode";
   static constexpr auto SETTING_AUDIOOUTPUT_GUISOUNDVOLUME = "audiooutput.guisoundvolume";

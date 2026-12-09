@@ -11,7 +11,6 @@
 #include "IStorageProvider.h"
 #include "MediaSource.h" // for std::vector<CMediaSource>
 #include "jobs/IJobCallback.h"
-#include "media/MediaSection.h"
 #include "storage/discs/IDiscDriveHandler.h"
 #include "threads/CriticalSection.h"
 #include "utils/DiscsUtils.h"
@@ -144,6 +143,9 @@ public:
   std::string GetDiskUniqueId(const std::string& devicePath="");
   bool HasMediaBlurayPlaylist(const std::string& devicePath = "");
 
+  //! \brief The playlist last played from a Blu-ray, by the id GetDiskUniqueId gives. Empty if none.
+  std::string GetRemovableBlurayPlaylist(const std::string& discId) const;
+
   /*! \brief Reset flag for removable bluray playlist status
    * This is needed as HasMediaBlurayPlaylist() is called every screen refresh when
    * the disc node is highlighted.
@@ -221,23 +223,6 @@ private:
    */
   void LoadAddonSources() const;
 
-  /*! \brief Get the addons root source for the given section
-   \param section the section whose add-ons are wanted
-   \return the given CMediaSource for the addon root directory, empty for a section with no
-   add-ons of its own
-   */
-  CMediaSource GetRootAddonTypeSource(KODI::MEDIA::MediaSection section) const;
-
-  /*! \brief Generate the addons source for the given content type
-   \param type the type of addon content desired
-   \param label the name of the addons source
-   \param thumb image to use as the icon
-   \return the given CMediaSource for the addon root directory
-   */
-  CMediaSource ComputeRootAddonTypeSource(const std::string& type,
-                                          const std::string& label,
-                                          const std::string& thumb) const;
-
   std::unique_ptr<IStorageProvider> m_platformStorage;
 #ifdef HAS_OPTICAL_DRIVE
   std::shared_ptr<IDiscDriveHandler> m_platformDiscDriveHander;
@@ -268,12 +253,32 @@ private:
    * application thread. \sa EjectTray \sa CloseTray \sa ToggleTray
    * \param devicePath Path of the drive, empty for the first available optical drive
    * \param operation What to ask the handler to do, reporting whether the drive moved
-   * \param eject Passed to the operation, for the one that needs to know
+   * \param mayOpen Whether the operation can open the tray, so playback from the disc is stopped
+   * and the disc unmounted first
    */
-  void OperateTray(
-      const std::string& devicePath,
-      const std::function<bool(IDiscDriveHandler&, const std::string&, bool)>& operation,
-      bool eject = true);
+  void OperateTray(const std::string& devicePath,
+                   const std::function<bool(IDiscDriveHandler&, const std::string&)>& operation,
+                   bool mayOpen);
+
+  /*! \brief Whether the player is playing something from the disc in a drive
+   * Only for the application thread, which owns the current item.
+   * \param translatedDevicePath The optical drive path, as TranslateDevicePath() returns it
+   */
+  bool IsPlayingFromDrive(const std::string& translatedDevicePath);
+
+  /*! \brief Whether a path is on the disc in a drive
+   * \param path A playing item's path or dynamic path
+   * \param roots The drive's path, as TranslateDevicePath() returns it, then the disc's mount
+   * points
+   */
+  bool IsPathOnDrive(std::string path, const std::vector<std::string>& roots);
+
+#ifndef TARGET_WINDOWS
+  /*! \brief Where the OS has mounted the disc in a drive
+   * \param translatedDevicePath The optical drive path, as TranslateDevicePath() returns it
+   */
+  std::vector<std::string> GetDiscMountPoints(const std::string& translatedDevicePath);
+#endif
 
   /*! \brief The generation of a drive, for a caller already holding m_muAutoSource
    * \param translatedDevicePath The optical drive path, as TranslateDevicePath() returns it

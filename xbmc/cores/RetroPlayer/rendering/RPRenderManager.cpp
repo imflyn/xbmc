@@ -8,6 +8,7 @@
 
 #include "RPRenderManager.h"
 
+#include "HdrOutput.h"
 #include "RenderContext.h"
 #include "RenderSettings.h"
 #include "RenderTranslator.h"
@@ -24,7 +25,9 @@
 #include "cores/RetroPlayer/process/RPProcessInfo.h"
 #include "cores/RetroPlayer/rendering/VideoRenderers/RPBaseRenderer.h"
 #include "cores/RetroPlayer/streams/RetroPlayerVideo.h"
+#include "cores/VideoPlayer/DVDCodecs/Video/DVDVideoCodec.h"
 #include "games/GameServices.h"
+#include "games/GameSettings.h"
 #include "pictures/Picture.h"
 #include "rendering/capture/CaptureReadback.h"
 #include "threads/SingleLock.h"
@@ -32,6 +35,7 @@
 #include "utils/ScopeGuard.h"
 #include "utils/TransformMatrix.h"
 #include "utils/log.h"
+#include "windowing/WinSystem.h"
 
 #include <cstring>
 #include <mutex>
@@ -100,6 +104,9 @@ void CRPRenderManager::Initialize()
 void CRPRenderManager::Deinitialize()
 {
   CLog::Log(LOGDEBUG, "RetroPlayer[RENDER]: Deinitializing render manager");
+
+  if (m_hdrOutput)
+    SetHdrOutput(false);
 
   DestroyContext();
 
@@ -217,8 +224,6 @@ bool CRPRenderManager::GetVideoBuffer(unsigned int width,
     renderBuffer = bufferPool->GetBuffer(width, height);
     if (renderBuffer != nullptr)
       break;
-    else
-      CLog::Log(LOGDEBUG, "RetroPlayer[RENDER]: Unable to get video buffer for frame");
   }
 
   if (renderBuffer == nullptr)
@@ -308,6 +313,7 @@ void CRPRenderManager::AddFrame(const uint8_t* data,
   for (auto renderBuffer : m_renderBuffers)
     renderBuffer->Release();
   m_renderBuffers = std::move(renderBuffers);
+  ++m_framesGiven;
 
   // Apply video properties to render buffers
   for (auto renderBuffer : m_renderBuffers)
@@ -580,6 +586,7 @@ void CRPRenderManager::RenderFrame(unsigned int width,
   for (IRenderBuffer* renderBuffer : m_renderBuffers)
     renderBuffer->Release();
   m_renderBuffers = {publishBuffer};
+  ++m_framesGiven;
 }
 
 void CRPRenderManager::SetSpeed(double speed)
@@ -610,9 +617,13 @@ void CRPRenderManager::FrameMove()
 
   if (bIsConfigured)
   {
-    std::unique_lock<std::mutex> lock{m_oldRenderersMutex};
-    for (auto& renderer : m_renderers)
-      renderer->FrameMove();
+    {
+      std::unique_lock<std::mutex> lock{m_oldRenderersMutex};
+      for (auto& renderer : m_renderers)
+        renderer->FrameMove();
+    }
+
+    UpdateHdrOutput();
   }
 }
 
@@ -620,6 +631,15 @@ void CRPRenderManager::FlushRendered()
 {
   for (IRenderBufferPool* pool : m_processInfo.GetBufferManager().GetBufferPools())
     pool->FlushRendered();
+}
+
+void CRPRenderManager::ReleaseUnusedTextures()
+{
+  for (const auto& renderer : m_renderers)
+  {
+    if (renderer->IsUnused())
+      renderer->ReleaseTextures();
+  }
 }
 
 void CRPRenderManager::CheckFlush()
@@ -652,18 +672,30 @@ void CRPRenderManager::CheckFlush()
   }
 }
 
-void CRPRenderManager::RenderWindow(bool bClear, const RESOLUTION_INFO& coordsRes)
+void CRPRenderManager::RenderWindow(bool bClear, const RESOLUTION_INFO& coordsRes, bool videoLayer)
 {
+  // In HDR the game goes under the GUI, which Kodi composites over it
+  if (!videoLayer)
+    m_windowRendered = true;
+  if (videoLayer != m_hdrOutput)
+    return;
+
   // Clear any old renderers on the rendering thread
   {
     std::unique_lock<std::mutex> lock{m_oldRenderersMutex};
     m_oldRenderers.clear();
+    ReleaseUnusedTextures();
   }
 
   // Get a renderer for the fullscreen window
   std::shared_ptr<CRPBaseRenderer> renderer = GetRendererForSettings(nullptr);
   if (!renderer)
     return;
+
+  const uint64_t framesGiven = m_framesGiven.load();
+  m_processInfo.GetDisplayPacing().OnFrameTaken(CDisplayPacing::Clock::now(),
+                                                framesGiven != m_lastFrameTaken);
+  m_lastFrameTaken = framesGiven;
 
   // Get a render buffer for the renderer
   IRenderBuffer* renderBuffer = GetRenderBuffer(renderer->GetBufferPool());
@@ -674,9 +706,96 @@ void CRPRenderManager::RenderWindow(bool bClear, const RESOLUTION_INFO& coordsRe
     m_renderContext.Clear(m_renderContext.UseLimitedColor() ? UTILS::COLOR::LIMITED_BLACK
                                                             : UTILS::COLOR::BLACK);
 
+  if (m_hdrOutput)
+    renderer->SetHdrLuminance(HDR_REFERENCE_WHITE, m_hdrPeak);
+
   RenderInternal(renderer, renderBuffer, bClear, 255);
 
+  // The renderer can be shared with a control, which is drawn in the GUI
+  renderer->SetHdrLuminance(0, 0);
+
   m_renderContext.SetRenderingResolution(coordsRes, false);
+}
+
+void CRPRenderManager::UpdateHdrOutput()
+{
+  const bool windowRendered = m_windowRendered;
+  m_windowRendered = false;
+
+  // HDR pays off with a video filter, whose scanlines and mask cost light
+  bool wanted = windowRendered &&
+                CServiceBroker::GetGameServices().GameSettings().HdrWithVideoFilters() &&
+                !GetEffectiveSettings(nullptr).GetShaderPreset().empty();
+  if (wanted)
+  {
+    const std::shared_ptr<CRPBaseRenderer> renderer = GetRendererForSettings(nullptr);
+
+    // Keep the output as it is until the filter has been tried, so one that fails to load
+    // never turns HDR on, and choosing another filter doesn't leave HDR for a frame
+    if (renderer && renderer->ShaderPresetPending())
+      return;
+
+    wanted = renderer && renderer->SupportsHdr() && !renderer->ShaderPresetFailed();
+  }
+
+  // A display that refused HDR is asked again once something changes
+  if (!wanted)
+    m_hdrRefused = false;
+  else if (m_hdrRefused)
+    return;
+
+  if (wanted != m_hdrOutput)
+    SetHdrOutput(wanted);
+}
+
+void CRPRenderManager::SetHdrOutput(bool hdr)
+{
+  CWinSystemBase* windowing = m_renderContext.Windowing();
+  if (windowing == nullptr)
+    return;
+
+  if (!hdr)
+  {
+    windowing->SetGuiCompositing(0);
+    windowing->SetHDR(nullptr);
+    windowing->SetColorimetry(nullptr);
+    windowing->SetVideoOutput(nullptr);
+    m_hdrOutput = false;
+    CLog::Log(LOGINFO, "RetroPlayer[RENDER]: Showing the game in SDR");
+    return;
+  }
+
+  const unsigned int peak = GetHdrPeak(windowing->GetDisplayHDRCapabilities().GetMaxLuminance());
+
+  VideoPicture picture;
+  GetHdrOutputPicture(picture, HDR_REFERENCE_WHITE, peak);
+
+  if (!windowing->SetVideoOutput(&picture))
+  {
+    CLog::Log(LOGINFO, "RetroPlayer[RENDER]: The display has no 10-bit output for HDR");
+    windowing->SetVideoOutput(nullptr);
+    m_hdrRefused = true;
+    return;
+  }
+
+  windowing->SetColorimetry(&picture);
+
+  if (!windowing->SetHDR(&picture) ||
+      !windowing->SetGuiCompositing(static_cast<int>(picture.color_transfer)))
+  {
+    CLog::Log(LOGINFO, "RetroPlayer[RENDER]: The display can't show the game in HDR");
+    windowing->SetGuiCompositing(0);
+    windowing->SetHDR(nullptr);
+    windowing->SetColorimetry(nullptr);
+    windowing->SetVideoOutput(nullptr);
+    m_hdrRefused = true;
+    return;
+  }
+
+  m_hdrOutput = true;
+  m_hdrPeak = peak;
+  CLog::Log(LOGINFO, "RetroPlayer[RENDER]: Showing the game in HDR, white at {} nits, peak {} nits",
+            HDR_REFERENCE_WHITE, peak);
 }
 
 void CRPRenderManager::RenderControl(bool bClear,
@@ -688,6 +807,7 @@ void CRPRenderManager::RenderControl(bool bClear,
   {
     std::unique_lock<std::mutex> lock{m_oldRenderersMutex};
     m_oldRenderers.clear();
+    ReleaseUnusedTextures();
   }
 
   // Get a renderer for the control
@@ -893,6 +1013,9 @@ std::shared_ptr<CRPBaseRenderer> CRPRenderManager::GetRendererForPool(
     if (!renderer && !shaderPreset.empty())
       m_failedShaderPresets.insert(shaderPreset);
   }
+
+  if (renderer)
+    renderer->SetUsed();
 
   return renderer;
 }
@@ -1146,7 +1269,7 @@ void CRPRenderManager::SaveThumbnail(const std::string& thumbnailPath, const Vid
                      scaleWidth, scaleHeight);
 
   const int bytesPerPixel = 4;
-  std::vector<uint8_t> scaledImage(scaleWidth * scaleHeight * bytesPerPixel);
+  std::vector<uint8_t> scaledImage(static_cast<size_t>(scaleWidth) * scaleHeight * bytesPerPixel);
 
   const AVPixelFormat outFormat = AV_PIX_FMT_BGR0;
   const int scaleStride = CRenderTranslator::TranslateWidthToBytes(scaleWidth, outFormat);

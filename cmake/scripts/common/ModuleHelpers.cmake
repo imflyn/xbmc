@@ -258,9 +258,13 @@ macro(BUILD_DEP_TARGET)
   endif()
 
   if(CMAKE_ARGS)
+    # Escape list separators, otherwise ExternalProject splits CMAKE_PREFIX_PATH into separate
+    # arguments and the external project only sees the first prefix path.
+    string(REPLACE ";" "$<SEMICOLON>" _prefix_path "${CMAKE_PREFIX_PATH}")
     set(CMAKE_ARGS CMAKE_ARGS ${CMAKE_ARGS}
                              -DPROJECTSOURCE=${PROJECTSOURCE}
-                             "-DCMAKE_PREFIX_PATH=${CMAKE_PREFIX_PATH}")
+                             "-DCMAKE_PREFIX_PATH=${_prefix_path}")
+    unset(_prefix_path)
 
     # We dont have a toolchain for windows, so manually add all the cmake
     # build arguments we may want
@@ -940,7 +944,8 @@ function(create_mesonhostmachine)
     set(meson_cpu_family aarch64)
   elseif("${UPPER_C_ARCH}" MATCHES "ARMV.")
     set(meson_cpu_family arm)
-  elseif("${UPPER_C_ARCH}" STREQUAL "X64" OR "${UPPER_C_ARCH}" STREQUAL "X86_64")
+  elseif("${UPPER_C_ARCH}" STREQUAL "X64" OR "${UPPER_C_ARCH}" STREQUAL "X86_64" OR
+         "${UPPER_C_ARCH}" STREQUAL "AMD64")
     set(meson_cpu_family x86_64)
   elseif("${UPPER_C_ARCH}" STREQUAL "X86" OR "${UPPER_C_ARCH}" MATCHES "I.86")
     set(meson_cpu_family x86)
@@ -983,7 +988,12 @@ endfunction()
 # sets meson_properties_string to PARENT_SCOPE
 function(create_mesonproperties)
 
-  string(APPEND output_string "pkg_config_libdir = '${DEPENDS_PATH}/lib/pkgconfig'\n")
+  set(pkg_config_libdir "'${DEPENDS_PATH}/lib/pkgconfig'")
+  if(CMAKE_SYSTEM_NAME STREQUAL "FreeBSD")
+    # meson installs .pc files to libdata/pkgconfig on FreeBSD
+    string(APPEND pkg_config_libdir ", '${DEPENDS_PATH}/libdata/pkgconfig'")
+  endif()
+  string(APPEND output_string "pkg_config_libdir = [${pkg_config_libdir}]\n")
   if(CMAKE_TOOLCHAIN_FILE)
     string(APPEND output_string "cmake_toolchain_file = '${CMAKE_TOOLCHAIN_FILE}'\n")
   endif()

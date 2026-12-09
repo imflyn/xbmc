@@ -16,9 +16,12 @@
 
 #include "ServiceBroker.h"
 #include "Util.h"
+#include "application/Application.h"
 #include "filesystem/SpecialProtocol.h"
 #include "interfaces/AnnouncementManager.h"
+#include "interfaces/AnnouncementV14.h"
 #include "interfaces/legacy/AddonUtils.h"
+#include "interfaces/legacy/CallbackHandler.h"
 #include "interfaces/legacy/Monitor.h"
 #include "interfaces/python/AddonPythonInvoker.h"
 #include "interfaces/python/PythonInvoker.h"
@@ -33,6 +36,36 @@
 #endif
 
 #include <algorithm>
+#include <chrono>
+#include <condition_variable>
+#include <system_error>
+#include <thread>
+#include <variant>
+
+using namespace std::chrono_literals;
+
+namespace
+{
+// how long to wait for the GIL once Kodi is stopping
+constexpr auto GIL_WAIT = 5s;
+
+struct GilWait
+{
+  std::mutex mutex;
+  std::condition_variable cv;
+  bool started{false};
+  bool done{false};
+  std::optional<bool> keep; // fn's result
+  bool timedOut{false};
+
+  // the GIL is kept until the process exits
+  [[noreturn]] void Park(std::unique_lock<std::mutex>& lock)
+  {
+    while (true)
+      cv.wait(lock);
+  }
+};
+} // namespace
 
 XBPython::XBPython()
 {
@@ -117,6 +150,10 @@ XBPython::~XBPython()
 
   if (Py_IsInitialized())
   {
+    // Uninitialize() kept the GIL for scripts or interpreters that are left, or it's lost
+    if (m_skipFinalize || m_gilLost)
+      return;
+
     // Switch to the main interpreter thread before finalizing
     PyThreadState_Swap(m_mainThreadState);
 
@@ -136,53 +173,63 @@ XBPython::~XBPython()
 
 #define CHECK_FOR_ENTRY(l, v) (l.hadSomethingRemoved ? (std::ranges::find(l, v) != l.end()) : true)
 
-void XBPython::Announce(ANNOUNCEMENT::AnnouncementFlag flag,
-                        const std::string& sender,
-                        const std::string& message,
-                        const CVariant& data)
+void XBPython::OnVideoLibraryEvent(const ANNOUNCEMENT::VideoLibraryEvent& event)
 {
-  if (flag & ANNOUNCEMENT::VideoLibrary)
+  OnLibraryEvent(event, "video");
+}
+
+void XBPython::OnAudioLibraryEvent(const ANNOUNCEMENT::AudioLibraryEvent& event)
+{
+  OnLibraryEvent(event, "music");
+}
+
+void XBPython::OnLibraryEvent(const ANNOUNCEMENT::LibraryEvent& event, const std::string& library)
+{
+  namespace LIBRARY = ANNOUNCEMENT::EVENT::LIBRARY;
+  if (std::holds_alternative<LIBRARY::ScanFinished>(event))
+    OnScanFinished(library);
+  else if (std::holds_alternative<LIBRARY::ScanStarted>(event))
+    OnScanStarted(library);
+  else if (std::holds_alternative<LIBRARY::CleanStarted>(event))
+    OnCleanStarted(library);
+  else if (std::holds_alternative<LIBRARY::CleanFinished>(event))
+    OnCleanFinished(library);
+}
+
+void XBPython::OnGUIEvent(const ANNOUNCEMENT::GUIEvent& event)
+{
+  namespace GUI = ANNOUNCEMENT::EVENT::GUI;
+  if (std::holds_alternative<GUI::ScreensaverDeactivated>(event))
+    OnScreensaverDeactivated();
+  else if (std::holds_alternative<GUI::ScreensaverActivated>(event))
+    OnScreensaverActivated();
+  else if (std::holds_alternative<GUI::DPMSDeactivated>(event))
+    OnDPMSDeactivated();
+  else if (std::holds_alternative<GUI::DPMSActivated>(event))
+    OnDPMSActivated();
+}
+
+void XBPython::OnAnnouncement(const ANNOUNCEMENT::Announcement& announcement)
+{
+  IAnnouncer::OnAnnouncement(announcement);
+
+  // Temporary: add-ons are given the JSON-RPC v14 notifications; removed with JSON-RPC v15.
+  for (const auto& [flag, sender, message, data] : ANNOUNCEMENT::V14::NotificationsOf(announcement))
   {
-    if (message == "OnScanFinished")
-      OnScanFinished("video");
-    else if (message == "OnScanStarted")
-      OnScanStarted("video");
-    else if (message == "OnCleanStarted")
-      OnCleanStarted("video");
-    else if (message == "OnCleanFinished")
-      OnCleanFinished("video");
-  }
-  else if (flag & ANNOUNCEMENT::AudioLibrary)
-  {
-    if (message == "OnScanFinished")
-      OnScanFinished("music");
-    else if (message == "OnScanStarted")
-      OnScanStarted("music");
-    else if (message == "OnCleanStarted")
-      OnCleanStarted("music");
-    else if (message == "OnCleanFinished")
-      OnCleanFinished("music");
-  }
-  else if (flag & ANNOUNCEMENT::GUI)
-  {
-    if (message == "OnScreensaverDeactivated")
-      OnScreensaverDeactivated();
-    else if (message == "OnScreensaverActivated")
-      OnScreensaverActivated();
-    else if (message == "OnDPMSDeactivated")
-      OnDPMSDeactivated();
-    else if (message == "OnDPMSActivated")
-      OnDPMSActivated();
+    std::string jsonData;
+    if (CJSONVariantWriter::Write(
+            data, jsonData,
+            CServiceBroker::GetSettingsComponent()->GetAdvancedSettings()->m_jsonOutputCompact))
+      OnNotification(sender,
+                     std::string(ANNOUNCEMENT::AnnouncementFlagToString(flag)) + "." +
+                         std::string(message),
+                     jsonData);
   }
 
-  std::string jsonData;
-  if (CJSONVariantWriter::Write(
-          data, jsonData,
-          CServiceBroker::GetSettingsComponent()->GetAdvancedSettings()->m_jsonOutputCompact))
-    OnNotification(sender,
-                   std::string(ANNOUNCEMENT::AnnouncementFlagToString(flag)) + "." +
-                       std::string(message),
-                   jsonData);
+  // abort once OnQuit is queued, so scripts get it before their abort
+  if (const auto* system = std::get_if<ANNOUNCEMENT::SystemEvent>(&announcement);
+      system && std::holds_alternative<ANNOUNCEMENT::EVENT::SYSTEM::Quit>(*system))
+    NotifyScriptAborting(nullptr);
 }
 
 // message all registered callbacks that we started playing
@@ -358,6 +405,9 @@ void XBPython::RegisterPythonMonitorCallBack(XBMCAddon::xbmc::Monitor* pCallback
   XBMC_TRACE;
   std::unique_lock lock(m_vecMonitorCallbackList);
   m_vecMonitorCallbackList.push_back(pCallback);
+  // the script may have been told to stop before it made this Monitor
+  if (m_abortedAllInvokers || m_abortedInvokers.contains(pCallback->GetInvokerId()))
+    pCallback->AbortNotify();
 }
 
 void XBPython::UnregisterPythonMonitorCallBack(XBMCAddon::xbmc::Monitor* pCallback)
@@ -504,6 +554,131 @@ void XBPython::Uninitialize()
 
   // cleanup threads that are still running
   tmpvec.clear();
+
+  // callbacks for the stopped scripts can still be queued
+  XBMCAddon::RetardedAsyncCallbackHandler::clearAllPendingCalls();
+
+  // a script that CScriptInvocationManager gave up on keeps its invoker, and a script that
+  // failed can leave its interpreter behind: then keep the GIL from now on, so no further
+  // Python code runs while Kodi exits, and don't finalize Python under them. Scripts not
+  // counted by now are refused in OnScriptInitialized().
+  int scriptsRunning;
+  {
+    std::unique_lock counterLock(m_critSection);
+    if (m_scriptsClosed)
+      return;
+    m_scriptsClosed = true;
+    scriptsRunning = static_cast<int>(m_scriptsStarted.size());
+  }
+  const auto keep = RunWithGil(
+      [scriptsRunning]
+      {
+        for (PyInterpreterState* interp = PyInterpreterState_Head(); interp;
+             interp = PyInterpreterState_Next(interp))
+        {
+          if (interp != PyInterpreterState_Main())
+            return true;
+        }
+        return scriptsRunning > 0;
+      });
+  if (!keep)
+  {
+    CLog::Log(LOGWARNING,
+              "XBPython: could not take the GIL, {} script(s) still running, not finalizing Python",
+              scriptsRunning);
+    m_skipFinalize = true;
+    return;
+  }
+  if (scriptsRunning > 0)
+    CLog::Log(LOGWARNING, "XBPython: {} script(s) still running, not finalizing Python",
+              scriptsRunning);
+  else if (*keep)
+    CLog::Log(LOGWARNING, "XBPython: a script interpreter was not ended, not finalizing Python");
+  m_skipFinalize = *keep;
+}
+
+std::optional<bool> XBPython::RunWithGil(const std::function<bool()>& fn)
+{
+  if (!g_application.IsStopping())
+  {
+    PyThreadState* ts = PyThreadState_New(PyInterpreterState_Main());
+    if (ts == nullptr)
+    {
+      CLog::LogF(LOGERROR, "PyThreadState_New failed");
+      return {};
+    }
+    PyEval_RestoreThread(ts);
+    if (fn())
+      return true;
+    PyThreadState_Clear(ts);
+    PyThreadState_DeleteCurrent();
+    return false;
+  }
+
+  if (m_gilLost)
+    return {};
+
+  // A C call can hold the GIL for good, and there's no timed way to take it, so wait on a
+  // helper thread. A helper that gets the GIL too late keeps it, so the script that held it
+  // doesn't run on while Kodi is torn down. Its thread state is in the main interpreter, which
+  // no script can free. fn only runs while the caller waits for it.
+  auto wait = std::make_shared<GilWait>();
+  try
+  {
+    std::thread(
+        [wait, fn]
+        {
+          PyThreadState* ts = PyThreadState_New(PyInterpreterState_Main());
+          if (ts != nullptr)
+            PyEval_RestoreThread(ts);
+          std::unique_lock lock(wait->mutex);
+          if (ts == nullptr)
+          {
+            wait->done = true;
+            wait->cv.notify_all();
+            return;
+          }
+          if (wait->timedOut)
+            wait->Park(lock);
+          wait->started = true;
+          wait->cv.notify_all();
+          lock.unlock();
+          const bool keep = fn();
+          if (!keep)
+          {
+            PyThreadState_Clear(ts);
+            PyThreadState_DeleteCurrent();
+          }
+          lock.lock();
+          wait->done = true;
+          wait->keep = keep;
+          wait->cv.notify_all();
+          if (keep)
+            wait->Park(lock);
+        })
+        .detach();
+  }
+  catch (const std::system_error& e)
+  {
+    CLog::LogF(LOGERROR, "no thread to take the GIL: {}", e.what());
+    return {};
+  }
+
+  std::unique_lock lock(wait->mutex);
+  if (!wait->cv.wait_for(lock, GIL_WAIT, [&wait] { return wait->started || wait->done; }))
+  {
+    wait->timedOut = true;
+    lock.unlock();
+    // a caller on another thread can still start a helper until this is set; it times out too
+    m_gilLost = true;
+    CLog::Log(LOGERROR, "XBPython: could not take the GIL within {} s, not running any more Python",
+              std::chrono::duration_cast<std::chrono::seconds>(GIL_WAIT).count());
+    return {};
+  }
+  wait->cv.wait(lock, [&wait] { return wait->done; });
+  if (!wait->keep)
+    CLog::LogF(LOGERROR, "PyThreadState_New failed");
+  return wait->keep;
 }
 
 void XBPython::Process()
@@ -535,7 +710,12 @@ bool XBPython::OnScriptInitialized(ILanguageInvoker* invoker)
   XBMC_TRACE;
   CLog::Log(LOGDEBUG, "initializing python script");
   std::unique_lock lock(m_critSection);
-  m_iDllScriptCounter++;
+  if (m_scriptsClosed)
+  {
+    CLog::Log(LOGWARNING, "XBPython: Python is shutting down, not starting the script");
+    return false;
+  }
+  m_scriptsStarted.insert(invoker);
 
   return true;
 }
@@ -558,8 +738,16 @@ void XBPython::NotifyScriptAborting(ILanguageInvoker* invoker)
   XBMC_TRACE;
 
   long invokerId(-1);
-  if (invoker != NULL)
-    invokerId = invoker->GetId();
+  {
+    std::unique_lock lock(m_vecMonitorCallbackList);
+    if (invoker != NULL)
+    {
+      invokerId = invoker->GetId();
+      m_abortedInvokers.insert(invokerId);
+    }
+    else
+      m_abortedAllInvokers = true;
+  }
 
   LOCK_AND_COPY(std::vector<XBMCAddon::xbmc::Monitor*>, tmp, m_vecMonitorCallbackList);
   for (auto& it : tmp)
@@ -574,6 +762,11 @@ void XBPython::NotifyScriptAborting(ILanguageInvoker* invoker)
 
 void XBPython::OnExecutionEnded(ILanguageInvoker* invoker)
 {
+  {
+    std::unique_lock lock(m_vecMonitorCallbackList);
+    m_abortedInvokers.erase(invoker->GetId());
+  }
+
   std::unique_lock lock(m_vecPyList);
   PyList::iterator it = m_vecPyList.begin();
   while (it != m_vecPyList.end())
@@ -594,11 +787,7 @@ void XBPython::OnScriptFinalized(ILanguageInvoker* invoker)
 {
   XBMC_TRACE;
   std::unique_lock lock(m_critSection);
-  // for linux - we never release the library. its loaded and stays in memory.
-  if (m_iDllScriptCounter)
-    m_iDllScriptCounter--;
-  else
-    CLog::Log(LOGERROR, "Python script counter attempted to become negative");
+  m_scriptsStarted.erase(invoker);
 }
 
 std::shared_ptr<ILanguageInvoker> XBPython::CreateInvoker()

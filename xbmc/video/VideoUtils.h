@@ -31,10 +31,15 @@ namespace KODI::VIDEO::UTILS
 /*! \brief
  *  Find a local trailer file for a given file item
  *  \param[in] item the file item
+ *  \param[in] movieFolder whether the movie has a folder of its own, its source's movies being in
+ *             separate folders, when a movie-trailer file there is its trailer. A disc folder
+ *             rip's folder is always its own.
  *  \param[in] optional Regexp cache to avoid recompilation
  *  \return non-empty string with path of trailer if found
  */
-std::string FindTrailer(const CFileItem& item, KODI::REGEXP::RegExpCache* cache = nullptr);
+std::string FindTrailer(const CFileItem& item,
+                        bool movieFolder,
+                        KODI::REGEXP::RegExpCache* cache = nullptr);
 
 /*!
  \brief Check whether an item is an optical media folder or its parent.
@@ -107,6 +112,20 @@ void SetEpisodeCounts(CFileItem& item, int total, int watched);
   \return std::nullopt if no nextpart tag, or the next part number if available.
   */
 std::optional<int> GetNextPartFromBookmark(const CBookmark& bookmark);
+
+/*! \brief Make the playerState of a bookmark that resumes a stack part.
+  \param part The stack part to resume (0-based)
+  \param playerState The player state within the part, or empty to resume from the start of the part
+  \return The playerState for the bookmark
+  */
+std::string MakeNextPartPlayerState(int part, const std::string& playerState);
+
+/*! \brief Get the player state within the part from a bookmark that resumes a stack part.
+  \param bookmark The bookmark to parse
+  \return std::nullopt if the bookmark doesn't resume within a part, otherwise the player state. The
+  bookmark time is then relative to the part.
+  */
+std::optional<std::string> GetNextPartPlayerStateFromBookmark(const CBookmark& bookmark);
 
 /*!
  \brief Get the resume offset and part number for the given stack item.
@@ -215,19 +234,15 @@ int SaveDiscPlaylistToLibrary(const CFileItem& item,
 bool SaveDiscPlaylist(CFileItem& item);
 
 /*!
- * \brief Announce a change of a file's play count as Files.OnPlayCountChanged, for any file in or
- * outside the library, so that e.g. the add-on whose plugin item it is can react.
- * \param[in] file The file. Its credentials are not announced.
- * \param[in] playCount The new play count
+ \brief Flag a library item that is still stored as its disc (BDMV folder or image), as a library
+ scanned before playlists were picked at scan time holds it, to be stored as the main title picked
+ for it when playback ends. That is what a scan stores now. The pick also points the paths in the
+ tag at the playlist, so CSaveFileState::DoWork() cannot tell from them that the stored file
+ differs.
+ \param item [in,out] The item, already pointed at the playlist picked
+ \param pathBeforePick [in] The item's dynamic path before the playlist was picked
+ \return True if the item was flagged
  */
-void AnnouncePlayCountChanged(const std::string& file, int playCount);
-
-/*!
- * \brief Announce a change of a file's resume point as Files.OnResumePointChanged, for any file in
- * or outside the library, so that e.g. the add-on whose plugin item it is can react.
- * \param[in] file The file. Its credentials are not announced.
- * \param[in] resumePoint The new resume point, at 0 seconds if it was reset
- */
-void AnnounceResumePointChanged(const std::string& file, const CBookmark& resumePoint);
+bool FlagMainTitleToSave(CFileItem& item, const std::string& pathBeforePick);
 
 } // namespace KODI::VIDEO::UTILS

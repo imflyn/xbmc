@@ -158,6 +158,19 @@ public:
   const std::string& GetEmulatorName() const { return m_emulatorName; }
   const std::string& GetPlatforms() const { return m_platforms; }
   const std::string& GetLibretroCore() const { return m_libretroCore; }
+
+  /*!
+   * \brief How far the core's states can be trusted, from libretro's core info
+   */
+  enum class SavestateFeatures
+  {
+    UNKNOWN,
+    DISABLED,
+    BASIC,
+    SERIALIZED,
+    DETERMINISTIC,
+  };
+  SavestateFeatures GetSavestateFeatures() const { return m_savestateFeatures; }
   bool SupportsDiscControl() const { return m_supportsDiscControl; }
 
   // Start/stop gameplay
@@ -180,6 +193,19 @@ public:
   void RunFrame(bool pollInput = true);
 
   /*!
+   * \brief Run a frame that will be rolled back, without the side effects of a
+   *        real one such as evaluating achievements
+   *
+   * \return False if the client can't, or the frame failed
+   */
+  bool RunFrameSpeculative();
+
+  /*!
+   * \brief Whether RunFrameSpeculative() may work, as far as is known yet
+   */
+  bool SupportsSpeculativeFrames() const;
+
+  /*!
    * \brief Tell the client what speed the player is running at
    *
    * \param speed The speed as a multiple of normal speed, with the player's own
@@ -199,10 +225,42 @@ public:
     Restore,
   };
   size_t GetSerializeSize(SerializeSizeMode mode = SerializeSizeMode::Lazy) const;
+
+  /*!
+   * \brief False once the client has run for a while and still gives no
+   *        savestate size, as it then can't save its state
+   *
+   * Reads what the client last answered to GetSerializeSize(), without asking it.
+   */
+  bool SupportsSavestates() const { return !m_noSerializeSize; }
+
+  // Some clients only give a savestate size once they have booted, so no size
+  // means no savestates only after this many frames, about ten seconds of play
+  static constexpr unsigned int SAVESTATE_SIZE_FRAMES = 600;
   bool Serialize(uint8_t* data, size_t size);
   RestoreResult Deserialize(const uint8_t* data,
                             size_t size,
                             const CGameClientDiscModel* discState = nullptr);
+
+  /*!
+   * \brief Save the client's state to be put back by RestoreState() after
+   * running frames ahead
+   *
+   * The client may refuse while a state couldn't be loaded back, such as
+   * while a tape is loading.
+   */
+  bool SerializeSpeculative(uint8_t* data, size_t size);
+
+  //! Whether SerializeSpeculative() asks the client for a state of its own
+  bool HasSpeculativeStates() const;
+
+  /*!
+   * \brief Put back a state this client produced moments ago
+   *
+   * Unlike Deserialize(), leaves the discs alone: the state was taken from the
+   * running client with the same media inserted.
+   */
+  bool RestoreState(const uint8_t* data, size_t size);
 
   /*!
    * \brief Hold the client still for the duration of a savestate snapshot
@@ -360,11 +418,14 @@ private:
   std::string m_emulatorName;
   std::string m_platforms;
   std::string m_libretroCore;
+  SavestateFeatures m_savestateFeatures{SavestateFeatures::UNKNOWN};
   bool m_supportsDiscControl{false};
 
   // Properties of the current playing file
   std::atomic_bool m_bIsPlaying; // True between OpenFile() and CloseFile()
   std::atomic_bool m_hasFrameRun{false};
+  std::atomic<unsigned int> m_framesRun{0}; // Counted up to SAVESTATE_SIZE_FRAMES
+  std::atomic_bool m_speculativeSupported{true};
   // The speed the player is running at, as a multiple of normal speed. Written
   // by the thread that changes the speed and read by the client's own, so it is
   // atomic; a client asks for it from inside a call of its own, which can be on
@@ -381,6 +442,7 @@ private:
   std::string m_missingFile; // The first file the client reported missing while loading
   bool m_bRequiresGameLoop = false;
   mutable size_t m_serializeSize = 0;
+  mutable std::atomic_bool m_noSerializeSize{false};
   IGameInputCallback* m_input = nullptr; // The input callback passed to OpenFile()
   std::atomic<double> m_framerate{0.0}; // Video frame rate (fps)
   std::atomic<double> m_samplerate{0.0}; // Audio sample rate (Hz)

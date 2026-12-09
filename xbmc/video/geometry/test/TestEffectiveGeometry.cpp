@@ -381,6 +381,43 @@ TEST(TestEffectiveGeometry, AnotherStreamKeepsTheLiveReading)
   EXPECT_EQ(GeometrySource::Live, ResolveEffectiveGeometry(InputsForStream(inputs, 1)).source);
 }
 
+//! A 4:3 SD frame flagged 16:9, whose letterbox the live reading took as 16:9 in a 4:3 frame.
+TEST(TestEffectiveGeometry, ALiveReadingOfTheOtherSdShapeReplacesTheFlag)
+{
+  GeometryInputs inputs;
+  inputs.stream.coded = CRectInt{0, 0, 704, 480};
+  inputs.stream.displayAspect = 16.0f / 9.0f;
+  inputs.hasLive = true;
+  inputs.live.hasReading = true;
+  inputs.live.rect = CRectInt{0, 60, 704, 420};
+  inputs.liveFrameCorrection = 0.75f;
+
+  const EffectiveGeometry result = ResolveEffectiveGeometry(inputs);
+
+  EXPECT_EQ(GeometrySource::Live, result.source);
+  EXPECT_EQ("1.78", result.label);
+  EXPECT_NEAR(4.0f / 3.0f, AspectOf(result.displayFrame), 0.001f);
+  EXPECT_NEAR(0.75f * (16.0f / 9.0f) / (704.0f / 480.0f), result.par, 0.0001f);
+}
+
+//! The reading was taken through the user's pixel ratio of 0.78: 704x374 is 2.28 as flagged.
+TEST(TestEffectiveGeometry, ALiveReadingIsJudgedThroughThePixelRatioItWasTakenThrough)
+{
+  GeometryInputs inputs;
+  inputs.stream.coded = CRectInt{0, 0, 704, 480};
+  inputs.stream.displayAspect = 16.0f / 9.0f;
+  inputs.hasLive = true;
+  inputs.live.hasReading = true;
+  inputs.live.rect = CRectInt{0, 53, 704, 427};
+  inputs.livePixelRatio = 0.78f;
+
+  const EffectiveGeometry result = ResolveEffectiveGeometry(inputs);
+
+  EXPECT_EQ(GeometrySource::Live, result.source);
+  EXPECT_FALSE(result.rejected);
+  EXPECT_NEAR(16.0f / 9.0f / 0.78f, result.aspect, 0.001f);
+}
+
 /*!
  * The schema says a label is empty when the ratio corresponds to none, because a client
  * compares it. Nearest() never rejects, so labelling through it would publish a section on no
@@ -908,38 +945,4 @@ TEST(TestEffectiveGeometry, PictureOnScreenWithNothingKnownIsTheDestination)
   const CRect dest{0.0f, 0.0f, 1920.0f, 1080.0f};
   ExpectRect(PictureOnScreen(RenderGeometry{}, CRect{0.0f, 0.0f, 3840.0f, 2160.0f}, dest), 0.0f,
              0.0f, 1920.0f, 1080.0f);
-}
-
-/*!
- * A title with one presentation ratio and scenes composed narrower inside it - a director
- * framing a shot, not the film changing shape. Following one brings the masking in for the
- * scene and out again after it, which is the room rearranging itself around the cutting.
- */
-TEST(TestEffectiveGeometry, AReadingNarrowerThanWhatIsServedDoesNotMoveTheRoom)
-{
-  EXPECT_FALSE(LiveReadingWidens(1.90f, 2.40f)) << "a scene composed narrower moved the room";
-  EXPECT_FALSE(LiveReadingWidens(1.78f, 2.40f));
-}
-
-//! \brief The other half: a title opening on an ident before it settles has to open the masking,
-//! or it plays the whole film inside the ident's shape.
-TEST(TestEffectiveGeometry, AReadingWiderThanWhatIsServedOpensTheRoom)
-{
-  EXPECT_TRUE(LiveReadingWidens(2.40f, 1.78f));
-
-  // Nothing served yet, which is a title with no stored measurement on its first reading.
-  EXPECT_TRUE(LiveReadingWidens(1.78f, 0.0f));
-}
-
-/*!
- * The detector wanders by a row or two between frames on the same shot. Without a floor those
- * readings ratchet the masking open a pixel at a time for the length of the film.
- */
-TEST(TestEffectiveGeometry, DetectorNoiseAroundTheServedRatioDoesNotRatchetItOpen)
-{
-  EXPECT_FALSE(LiveReadingWidens(2.4001f, 2.40f));
-  EXPECT_FALSE(LiveReadingWidens(2.41f, 2.40f));
-
-  // The vocabulary's closest neighbouring pair still has to get through.
-  EXPECT_TRUE(LiveReadingWidens(2.00f, 1.85f));
 }

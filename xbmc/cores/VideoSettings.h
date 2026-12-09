@@ -11,6 +11,7 @@
 #include "utils/Map.h"
 
 #include <optional>
+#include <string>
 #include <string_view>
 
 #include <fmt/format.h>
@@ -196,19 +197,32 @@ private:
                 "add/remove a mapping?");
 };
 
+// The values are stored per file and in settings; the missing ones belong to removed modes.
 enum ViewMode
 {
   ViewModeNormal = 0,
-  ViewModeZoom,
-  ViewModeStretch4x3,
-  ViewModeWideZoom,
-  ViewModeStretch16x9,
-  ViewModeOriginal,
-  ViewModeCustom,
-  ViewModeStretch16x9Nonlin,
-  ViewModeZoom120Width,
-  ViewModeZoom110Width
+  ViewModeStretch4x3 = 2,
+  ViewModeStretch16x9 = 4,
+  ViewModeOriginal = 5,
+  ViewModeCustom = 6,
+  ViewModeStretchToFill = 10
 };
+
+//! The view mode a stored value names, or Normal for one no mode has.
+constexpr int ViewModeFromStored(int value)
+{
+  switch (value)
+  {
+    case ViewModeStretch4x3:
+    case ViewModeStretch16x9:
+    case ViewModeOriginal:
+    case ViewModeCustom:
+    case ViewModeStretchToFill:
+      return value;
+    default:
+      return ViewModeNormal;
+  }
+}
 
 class CVideoSettings
 {
@@ -221,7 +235,6 @@ public:
   EINTERLACEMETHOD m_InterlaceMethod;
   ESCALINGMETHOD m_ScalingMethod;
   int m_ViewMode; // current view mode
-  float m_CustomZoomAmount; // custom setting zoom amount
   float m_CustomPixelRatio; // custom setting pixel ratio
   float m_CustomVerticalShift; // custom setting vertical shift
   bool  m_CustomNonLinStretch;
@@ -249,6 +262,23 @@ public:
   float m_ToneMapParam;
   int m_Orientation;
   int m_CenterMixLevel; // relative to metadata or default
+
+  //! \brief Display aspect ratio the viewer declared for this file, 0 for none. Overrides
+  //! anything measured, with no plausibility check.
+  float m_declaredAspect{0.0f};
+
+  //! \brief When m_declaredAspect was set. Empty when there is no declaration.
+  std::string m_declaredOn;
+
+  //! \brief What detection reported at the moment of declaring, or 0 if it had no answer.
+  float m_detectedWhenDeclared{0.0f};
+
+  //! \brief Declare \p ratio as what the content is, stamping the two members above.
+  void DeclareAspect(float ratio, float detectedNow);
+
+  //! \brief Withdraw the declaration and the provenance that travelled with it.
+  void ClearDeclaredAspect();
+
   std::optional<bool>
       m_isDefaultVideoSettings; //!< true: default video settings, false: video specific
 };
@@ -278,7 +308,7 @@ public:
    */
   void SetSubtitleVerticalPosition(int value, bool save);
 
-  void SetViewMode(int mode, float zoom, float par, float shift, bool stretch);
+  void SetViewMode(int mode, float par, float shift, bool stretch);
   void SetVolumeAmplification(float amp);
 
 protected:

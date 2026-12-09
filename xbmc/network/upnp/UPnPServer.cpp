@@ -19,6 +19,7 @@
 #include "filesystem/MusicDatabaseDirectory.h"
 #include "filesystem/MusicDatabaseDirectory/DirectoryNode.h"
 #include "filesystem/MusicDatabaseDirectory/QueryParams.h"
+#include "filesystem/SourcesDirectory.h"
 #include "filesystem/SpecialProtocol.h"
 #include "filesystem/VideoDatabaseDirectory.h"
 #include "filesystem/VideoDatabaseDirectory/DirectoryNode.h"
@@ -52,12 +53,13 @@
 #include "video/VideoDatabase.h"
 #include "video/VideoDbPaths.h"
 #include "video/VideoFileItemClassify.h"
+#include "video/VideoLibrary.h"
 #include "video/VideoLibraryQueue.h"
 #include "video/VideoThumbLoader.h"
-#include "video/VideoUtils.h"
 #include "view/GUIViewState.h"
 
 #include <memory>
+#include <variant>
 
 #include <Platinum/Source/Platinum/Platinum.h>
 
@@ -370,7 +372,8 @@ PLT_MediaObject* CUPnPServer::Build(const std::shared_ptr<CFileItem>& item,
         }
 
         // all items apart from songs (artists, albums, etc) are folders
-        if (!item->HasMusicInfoTag() || item->GetMusicInfoTag()->GetMediaType() != KODI::MEDIA::TYPE::SONG)
+        if (!item->HasMusicInfoTag() ||
+            item->GetMusicInfoTag()->GetMediaType() != MEDIA::TYPE::SONG)
         {
           item->SetFolder(true);
         }
@@ -428,8 +431,8 @@ PLT_MediaObject* CUPnPServer::Build(const std::shared_ptr<CFileItem>& item,
           }
         }
 
-        if (item->GetVideoInfoTag()->GetMediaType() == KODI::MEDIA::TYPE::TV_SHOW ||
-            item->GetVideoInfoTag()->GetMediaType() == KODI::MEDIA::TYPE::SEASON)
+        const MEDIA::TYPE type = item->GetVideoInfoTag()->GetMediaType();
+        if (type == MEDIA::TYPE::TV_SHOW || type == MEDIA::TYPE::SEASON)
         {
           // for tvshows and seasons, iEpisode and playCount are
           // invalid
@@ -511,82 +514,84 @@ failure:
 }
 
 /*----------------------------------------------------------------------
-|   CUPnPServer::Announce
+|   CUPnPServer::OnLibraryEvent
 +---------------------------------------------------------------------*/
-void CUPnPServer::Announce(AnnouncementFlag flag,
-                           const std::string& sender,
-                           const std::string& message,
-                           const CVariant& data)
+void CUPnPServer::OnVideoLibraryEvent(const VideoLibraryEvent& event)
 {
-  NPT_String path;
+  OnLibraryEvent(event, VideoLibrary);
+}
+
+void CUPnPServer::OnAudioLibraryEvent(const AudioLibraryEvent& event)
+{
+  OnLibraryEvent(event, AudioLibrary);
+}
+
+void CUPnPServer::OnLibraryEvent(const LibraryEvent& event, AnnouncementFlag flag)
+{
+  namespace LIBRARY = EVENT::LIBRARY;
   int item_id;
-  std::string item_type;
+  MEDIA::TYPE item_type{MEDIA::TYPE::NONE};
 
-  if (sender != CAnnouncementManager::ANNOUNCEMENT_SENDER)
-    return;
-
-  if (message != "OnUpdate" && message != "OnRemove" && message != "OnScanStarted" &&
-      message != "OnScanFinished")
-    return;
-
-  if (data.isNull())
+  if (std::holds_alternative<LIBRARY::ScanStarted>(event))
   {
-    if (message == "OnScanStarted" || message == "OnCleanStarted")
-    {
-      m_scanning = true;
-    }
-    else if (message == "OnScanFinished" || message == "OnCleanFinished")
-    {
-      OnScanCompleted(flag);
-    }
+    m_scanning = true;
+  }
+  else if (std::holds_alternative<LIBRARY::ScanFinished>(event))
+  {
+    OnScanCompleted(flag);
   }
   else
   {
     // handle both updates & removals
-    if (!data["item"].isNull())
+    if (const auto* update = std::get_if<LIBRARY::Update>(&event))
     {
-      item_id = (int)data["item"]["id"].asInteger();
-      item_type = data["item"]["type"].asString();
+      item_id = update->id;
+      item_type = update->type;
+    }
+    else if (const auto* remove = std::get_if<LIBRARY::Remove>(&event))
+    {
+      item_id = remove->id;
+      item_type = remove->type;
     }
     else
-    {
-      item_id = (int)data["id"].asInteger();
-      item_type = data["type"].asString();
-    }
+      return;
 
     // we always update 'recently added' nodes along with the specific container,
     // as we don't differentiate 'updates' from 'adds' in RPC interface
     if (flag == VideoLibrary)
     {
-      if (item_type == KODI::MEDIA::NameOf(KODI::MEDIA::TYPE::EPISODE))
+      switch (item_type)
       {
-        CVideoDatabase db;
-        if (!db.Open())
-          return;
-        int show_id = db.GetTvShowForEpisode(item_id);
-        int season_id = db.GetSeasonForEpisode(item_id);
-        UpdateContainer(StringUtils::Format("{}{}/", VIDEO::DB_PATH::TVSHOW_TITLES, show_id));
-        UpdateContainer(StringUtils::Format("{}{}/{}/?tvshowid={}", VIDEO::DB_PATH::TVSHOW_TITLES, show_id,
-                                            season_id, show_id));
-        UpdateContainer(VIDEO::DB_PATH::RECENTLY_ADDED_EPISODES);
-      }
-      else if (item_type == KODI::MEDIA::NameOf(KODI::MEDIA::TYPE::TV_SHOW))
-      {
-        UpdateContainer(MEDIA::LIBRARY_PATH::TVSHOW_TITLES);
-        UpdateContainer(VIDEO::DB_PATH::RECENTLY_ADDED_EPISODES);
-      }
-      else if (item_type == KODI::MEDIA::NameOf(KODI::MEDIA::TYPE::MOVIE))
-      {
-        UpdateContainer(MEDIA::LIBRARY_PATH::MOVIE_TITLES);
-        UpdateContainer(VIDEO::DB_PATH::RECENTLY_ADDED_MOVIES);
-      }
-      else if (item_type == KODI::MEDIA::NameOf(KODI::MEDIA::TYPE::MUSIC_VIDEO))
-      {
-        UpdateContainer(MEDIA::LIBRARY_PATH::MUSICVIDEO_TITLES);
-        UpdateContainer(VIDEO::DB_PATH::RECENTLY_ADDED_MUSICVIDEOS);
+        case MEDIA::TYPE::EPISODE:
+        {
+          CVideoDatabase db;
+          if (!db.Open())
+            return;
+          int show_id = db.GetTvShowForEpisode(item_id);
+          int season_id = db.GetSeasonForEpisode(item_id);
+          UpdateContainer(StringUtils::Format("{}{}/", VIDEO::DB_PATH::TVSHOW_TITLES, show_id));
+          UpdateContainer(StringUtils::Format("{}{}/{}/?tvshowid={}", VIDEO::DB_PATH::TVSHOW_TITLES,
+                                              show_id, season_id, show_id));
+          UpdateContainer(VIDEO::DB_PATH::RECENTLY_ADDED_EPISODES);
+          break;
+        }
+        case MEDIA::TYPE::TV_SHOW:
+          UpdateContainer(MEDIA::LIBRARY_PATH::TVSHOW_TITLES);
+          UpdateContainer(VIDEO::DB_PATH::RECENTLY_ADDED_EPISODES);
+          break;
+        case MEDIA::TYPE::MOVIE:
+          UpdateContainer(MEDIA::LIBRARY_PATH::MOVIE_TITLES);
+          UpdateContainer(VIDEO::DB_PATH::RECENTLY_ADDED_MOVIES);
+          break;
+        case MEDIA::TYPE::MUSIC_VIDEO:
+          UpdateContainer(MEDIA::LIBRARY_PATH::MUSICVIDEO_TITLES);
+          UpdateContainer(VIDEO::DB_PATH::RECENTLY_ADDED_MUSICVIDEOS);
+          break;
+        default:
+          break;
       }
     }
-    else if (flag == AudioLibrary && item_type == KODI::MEDIA::NameOf(KODI::MEDIA::TYPE::SONG))
+    else if (flag == AudioLibrary && item_type == MEDIA::TYPE::SONG)
     {
       // we also update the 'songs' container is maybe a performance drop too
       // high? would need to check if slow clients even cache at all anyway
@@ -721,18 +726,22 @@ NPT_Result CUPnPServer::OnBrowseMetadata(PLT_ActionReference& action,
       // however this is quicker to implement and subsequently purge when a
       // better solution presents itself
       std::string child_id((const char*)id);
-      if (StringUtils::StartsWithNoCase(child_id, "special://musicplaylists/"))
+      if (StringUtils::StartsWithNoCase(child_id,
+                                        CUtil::PlaylistsPathOf(KODI::MEDIA::MediaSection::MUSIC)))
         parent = MUSIC::DB_PATH::ROOT;
-      else if (StringUtils::StartsWithNoCase(child_id, "special://videoplaylists/"))
+      else if (StringUtils::StartsWithNoCase(
+                   child_id, CUtil::PlaylistsPathOf(KODI::MEDIA::MediaSection::VIDEO)))
         parent = MEDIA::LIBRARY_PATH::VIDEO;
-      else if (StringUtils::StartsWithNoCase(child_id, "sources://video/"))
+      else if (StringUtils::StartsWithNoCase(
+                   child_id, CSourcesDirectory::PathOf(KODI::MEDIA::MediaSection::VIDEO)))
         parent = MEDIA::LIBRARY_PATH::VIDEO;
       else if (CUtil::IsInPlaylistsFolder(child_id, KODI::MEDIA::MediaSection::MUSIC))
-        parent = "special://musicplaylists/";
+        parent = CUtil::PlaylistsPathOf(KODI::MEDIA::MediaSection::MUSIC);
       else if (CUtil::IsInPlaylistsFolder(child_id, KODI::MEDIA::MediaSection::VIDEO))
-        parent = "special://videoplaylists/";
+        parent = CUtil::PlaylistsPathOf(KODI::MEDIA::MediaSection::VIDEO);
       else
-        parent = "sources://video/"; // this can only match video sources
+        parent = CSourcesDirectory::PathOf(
+            KODI::MEDIA::MediaSection::VIDEO); // this can only match video sources
     }
 
     if (IsVideoDb(*item))
@@ -862,13 +871,12 @@ NPT_Result CUPnPServer::OnBrowseDirectChildren(PLT_ActionReference& action,
   // video nodes
   if (items.GetPath() == MUSIC::DB_PATH::ROOT)
   {
-    CFileItemPtr playlists(new CFileItem("special://musicplaylists/", true));
+    CFileItemPtr playlists(
+        new CFileItem(CUtil::PlaylistsPathOf(KODI::MEDIA::MediaSection::MUSIC), true));
     playlists->SetLabel(CServiceBroker::GetResourcesComponent().GetLocalizeStrings().Get(136));
     items.Add(playlists);
 
-    CVideoDatabase database;
-    database.Open();
-    if (database.HasContent(VideoDbContentType::MUSICVIDEOS))
+    if (VIDEO::LIBRARY::HasContent(VideoDbContentType::MUSICVIDEOS))
     {
       CFileItemPtr mvideos(new CFileItem(MEDIA::LIBRARY_PATH::MUSICVIDEOS, true));
       mvideos->SetLabel(CServiceBroker::GetResourcesComponent().GetLocalizeStrings().Get(20389));
@@ -1176,22 +1184,16 @@ NPT_Result CUPnPServer::OnSearchContainer(PLT_ActionReference& action,
   }
   else if (searchClass.Find("object.container.playlistContainer") >= 0)
   {
-    return OnBrowseDirectChildren(action, "special://musicplaylists/", filter, starting_index,
-                                  requested_count, sort_criteria, context);
+    return OnBrowseDirectChildren(action,
+                                  CUtil::PlaylistsPathOf(KODI::MEDIA::MediaSection::MUSIC).c_str(),
+                                  filter, starting_index, requested_count, sort_criteria, context);
   }
   else if (searchClass.Find("object.container.album.videoAlbum.videoBroadcastShow") >= 0)
   {
-    CVideoDatabase database;
-    if (!database.Open())
-    {
-      action->SetError(800, "Internal Error");
-      return NPT_SUCCESS;
-    }
-
     CFileItemList items;
-    if (!database.GetTvShowsByWhere(std::string{VIDEO::DB_PATH::TVSHOW_TITLES} + "?local", CDatabase::Filter(), items,
-                                    SortDescription(),
-                                    GetRequiredVideoDbDetails(NPT_String(filter))))
+    if (!VIDEO::LIBRARY::GetTvShowsByWhere(std::string{VIDEO::DB_PATH::TVSHOW_TITLES} + "?local",
+                                           CDatabase::Filter(), items, SortDescription(),
+                                           GetRequiredVideoDbDetails(NPT_String(filter))))
     {
       action->SetError(800, "Internal Error");
       return NPT_SUCCESS;
@@ -1203,17 +1205,10 @@ NPT_Result CUPnPServer::OnSearchContainer(PLT_ActionReference& action,
   }
   else if (searchClass.Find("object.container.album.videoAlbum.videoBroadcastSeason") >= 0)
   {
-    CVideoDatabase database;
-    if (!database.Open())
-    {
-      action->SetError(800, "Internal Error");
-      return NPT_SUCCESS;
-    }
-
     CFileItemList items;
-    if (!database.GetSeasonsByWhere(
+    if (!VIDEO::LIBRARY::GetSeasonsByWhere(
             StringUtils::Format("{}-1/?local", VIDEO::DB_PATH::TVSHOW_TITLES), CDatabase::Filter(),
-                                    items, true))
+            items, true))
     {
       action->SetError(800, "Internal Error");
       return NPT_SUCCESS;
@@ -1257,8 +1252,9 @@ NPT_Result CUPnPServer::OnSearchContainer(PLT_ActionReference& action,
 
     if (allVideoItems || searchClass.Find("object.item.videoItem.videoBroadcast") >= 0)
     {
-      if (!database.GetEpisodesByWhere(std::string{VIDEO::DB_PATH::TVSHOW_TITLES} + "?local", CDatabase::Filter(),
-                                       items, true, SortDescription(), requiredVideoDbDetails))
+      if (!database.GetEpisodesByWhere(std::string{VIDEO::DB_PATH::TVSHOW_TITLES} + "?local",
+                                       CDatabase::Filter(), items, SortDescription(),
+                                       requiredVideoDbDetails))
       {
         action->SetError(800, "Internal Error");
         return NPT_SUCCESS;
@@ -1274,7 +1270,7 @@ NPT_Result CUPnPServer::OnSearchContainer(PLT_ActionReference& action,
     if (allVideoItems || searchClass.Find("object.item.videoItem.musicVideoClip") >= 0)
     {
       if (!database.GetMusicVideosByWhere(std::string{VIDEO::DB_PATH::MUSICVIDEO_TITLES} + "?local",
-                                          CDatabase::Filter(), items, true, SortDescription(),
+                                          CDatabase::Filter(), items, SortDescription(),
                                           requiredVideoDbDetails))
       {
         action->SetError(800, "Internal Error");
@@ -1370,10 +1366,7 @@ NPT_Result CUPnPServer::OnUpdateObject(PLT_ActionReference& action,
       NPT_CHECK_LABEL(position.ToInteger32(resume), args);
 
       if (resume <= 0)
-      {
         db.ClearBookMarksOfFile(file_path, CBookmark::RESUME);
-        VIDEO::UTILS::AnnounceResumePointChanged(file_path, {});
-      }
       else
       {
         CBookmark bookmark;
@@ -1382,15 +1375,16 @@ NPT_Result CUPnPServer::OnUpdateObject(PLT_ActionReference& action,
         bookmark.playerState = new_vals["lastPlayerState"];
 
         db.AddBookMarkToFile(file_path, bookmark, CBookmark::RESUME);
-        VIDEO::UTILS::AnnounceResumePointChanged(file_path, bookmark);
       }
       if (playCount.IsEmpty())
       {
-        CVariant data;
-        data["id"] = updated.GetVideoInfoTag()->m_iDbId;
-        data["type"] = updated.GetVideoInfoTag()->m_type;
-        CServiceBroker::GetAnnouncementManager()->Announce(ANNOUNCEMENT::VideoLibrary, "OnUpdate",
-                                                           data);
+        const MEDIA::TYPE type{updated.GetVideoInfoTag()->GetMediaType()};
+        CServiceBroker::GetAnnouncementManager()->Announce(
+            ANNOUNCEMENT::VideoLibraryEvent{ANNOUNCEMENT::EVENT::LIBRARY::Update{
+                .type = type,
+                .otherType =
+                    type == MEDIA::TYPE::NONE ? updated.GetVideoInfoTag()->m_type : std::string{},
+                .id = updated.GetVideoInfoTag()->m_iDbId}});
       }
       updatelisting = true;
     }
@@ -1406,7 +1400,6 @@ NPT_Result CUPnPServer::OnUpdateObject(PLT_ActionReference& action,
         lastPlayedObj.SetFromW3CDateTime(lastPlayed.GetChars());
 
       db.SetPlayCount(updated, count, lastPlayedObj);
-      VIDEO::UTILS::AnnouncePlayCountChanged(file_path, count);
       updatelisting = true;
     }
 
@@ -1473,8 +1466,12 @@ failure:
 NPT_Result CUPnPServer::ServeFile(const NPT_HttpRequest& request,
                                   const NPT_HttpRequestContext& context,
                                   NPT_HttpResponse& response,
-                                  const NPT_String& md5)
+                                  const NPT_String& requested_path)
 {
+  // Platinum joins the requested hash to the "/" file root
+  const NPT_String md5(requested_path.StartsWith("/") ? requested_path.SubString(1)
+                                                      : requested_path);
+
   // Translate hash to filename
   NPT_String file_path(md5), *file_path2;
   {

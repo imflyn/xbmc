@@ -11,6 +11,7 @@
 #include "jobs/JobQueue.h"
 #include "threads/CriticalSection.h"
 
+#include <atomic>
 #include <map>
 #include <memory>
 #include <set>
@@ -112,11 +113,13 @@ public:
    \param[inout] item Video item to be refreshed
    \param[in] forceRefresh Whether to force a complete refresh (including NFO or internet lookup)
    \param[in] refreshAll Whether to refresh all sub-items (in case of a tvshow)
+   \param[out] removed Whether a refresh that failed had taken the item out of the library
    \return True if the item has been successfully refreshed, false otherwise.
   */
   bool RefreshItemModal(std::shared_ptr<CFileItem> item,
-                        bool forceRefresh = true,
-                        bool refreshAll = false);
+                        bool forceRefresh,
+                        bool refreshAll,
+                        bool& removed);
 
   /*!
    \brief Queue a watched status update job.
@@ -174,8 +177,9 @@ private:
   typedef std::set<CVideoLibraryJob*> VideoLibraryJobs;
   typedef std::map<std::string, VideoLibraryJobs> VideoLibraryJobMap;
   VideoLibraryJobMap m_jobs;
-  CCriticalSection m_critical;
+  mutable CCriticalSection m_critical;
 
-  bool m_modal = false;
-  bool m_cleaning = false;
+  // Set on the thread cleaning the library, and read by others
+  std::atomic<bool> m_modal{false};
+  std::atomic<bool> m_cleaning{false};
 };

@@ -62,7 +62,11 @@ public:
 
   static void ManageVideoVersions(const std::shared_ptr<CFileItem>& item);
 
-  static bool GetItemsForTag(const std::string &strHeading, const std::string &type, CFileItemList &items, int idTag = -1, bool showAll = true);
+  static bool GetItemsForTag(const std::string& strHeading,
+                             const std::string& type,
+                             std::vector<int>& items,
+                             int idTag = -1,
+                             bool showAll = true);
   static bool AddItemsToTag(const std::shared_ptr<CFileItem>& tagItem);
   static bool RemoveItemsFromTag(const std::shared_ptr<CFileItem>& tagItem);
 
@@ -119,7 +123,7 @@ protected:
   bool m_hasUpdatedThumb = false;
   bool m_hasUpdatedUserrating = false;
   int m_startUserrating = -1;
-  bool m_hasUpdatedItems{false};
+  bool m_hasUpdatedItems{false}; //!< Other items changed, or the art of an item moved on from
   bool m_refreshEnabled{false}; //!< May the item be refreshed
 
 private:

@@ -116,9 +116,13 @@ CLinuxRendererGL::CLinuxRendererGL()
   m_format = AV_PIX_FMT_NONE;
 
   std::tie(m_useDithering, m_ditherDepth) = CServiceBroker::GetWinSystem()->GetDitherSettings();
-  // TODO: GL does not support Auto dithering yet; treat as 8-bit (previous default)
+  // As on GLES, an SDR display is taken to show 8 bits whatever the framebuffer depth
   if (m_ditherDepth == 0)
-    m_ditherDepth = 8;
+  {
+    m_ditherDepth = CServiceBroker::GetWinSystem()->IsHDRDisplay()
+                        ? CServiceBroker::GetWinSystem()->GetOutputBitDepth()
+                        : 8;
+  }
 
   m_fullRange = !CServiceBroker::GetWinSystem()->UseLimitedColor();
 
@@ -317,8 +321,21 @@ void CLinuxRendererGL::AddVideoPicture(const VideoPicture &picture, int index)
   buf.hasDisplayMetadata = picture.hasDisplayMetadata;
   buf.displayMetadata = picture.displayMetadata;
   buf.lightMetadata = picture.lightMetadata;
-  if (picture.hasLightMetadata && picture.lightMetadata.MaxCLL)
-    buf.hasLightMetadata = picture.hasLightMetadata;
+  buf.hasLightMetadata = picture.hasLightMetadata && picture.lightMetadata.MaxCLL;
+}
+
+bool CLinuxRendererGL::SupportsLiveHDRMetadata() const
+{
+  return CServiceBroker::GetWinSystem()->SupportsLiveHDRMetadata();
+}
+
+bool CLinuxRendererGL::UpdateLightMetadata(const VideoPicture& picture)
+{
+  // nothing to push unless the window system applies the metadata live
+  if (!m_passthroughHDR || !SupportsLiveHDRMetadata())
+    return true;
+
+  return CServiceBroker::GetWinSystem()->RefreshHDRLightMetadata(&picture);
 }
 
 void CLinuxRendererGL::ReleaseBuffer(int idx)
@@ -510,6 +527,15 @@ void CLinuxRendererGL::RenderUpdate(int index, int index2, bool clear, unsigned 
       ClearBackBuffer();
 
     return;
+  }
+
+  if (const bool fullRange = !CServiceBroker::GetWinSystem()->UseLimitedColor();
+      fullRange != m_fullRange)
+  {
+    m_fullRange = fullRange;
+    m_reloadShaders = true;
+    // the CMS output shader bakes in the range
+    m_scalingMethodGui = VS_SCALINGMETHOD_MAX;
   }
 
   ManageRenderArea();

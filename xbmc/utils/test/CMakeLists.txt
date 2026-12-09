@@ -1,9 +1,11 @@
-set(SOURCES TestAlarmClock.cpp
+set(SOURCES TestActorProtocol.cpp
+            TestAlarmClock.cpp
             TestAliasShortcutUtils.cpp
             TestArchive.cpp
             TestArtUtils.cpp
             TestAspectRatioVocabulary.cpp
             TestBase64.cpp
+            TestBitReader.cpp
             TestBitstreamConverter.cpp
             TestBitstreamStats.cpp
             TestCharsetConverter.cpp
@@ -23,6 +25,7 @@ set(SOURCES TestAlarmClock.cpp
             TestGlobalsHandling.cpp
             TestGroupUtils.cpp
             TestGPUInfo.cpp
+            TestHevcSei.cpp
             TestHTMLUtil.cpp
             TestHttpHeader.cpp
             TestHttpParser.cpp
@@ -33,9 +36,7 @@ set(SOURCES TestAlarmClock.cpp
             TestJSONVariantParser.cpp
             TestJSONVariantWriter.cpp
             TestLabelFormatter.cpp
-            TestLangCodeExpander.cpp
             TestLegacyPathTranslation.cpp
-            TestLocale.cpp
             Testlog.cpp
             TestMap.cpp
             TestMathUtils.cpp
@@ -46,8 +47,9 @@ set(SOURCES TestAlarmClock.cpp
             TestRegExp.cpp
             TestRingBuffer.cpp
             TestRssReader.cpp
-            TestScraperParser.cpp
+            TestSaveFileStateJob.cpp
             TestScraperUrl.cpp
+            TestScreenshot.cpp
             TestSet.cpp
             TestSortUtils.cpp
             TestStopwatch.cpp
@@ -57,9 +59,12 @@ set(SOURCES TestAlarmClock.cpp
             TestSystemInfo.cpp
             TestURI.cpp
             TestURIParser.cpp
-            TestURIUtils.cpp
+            TestURIUtilsArchives.cpp
+            TestURIUtilsClassification.cpp
+            TestURIUtilsDiscPaths.cpp
+            TestURIUtilsEncoding.cpp
+            TestURIUtilsPaths.cpp
             TestUrlOptions.cpp
-            TestUrlParsing.cpp
             TestVariant.cpp
             TestXBMCTinyXML.cpp
             TestXBMCTinyXML2.cpp

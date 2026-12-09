@@ -92,15 +92,7 @@ bool CGameWindowFullScreen::OnAction(const CAction& action)
       TriggerOSD();
       return true;
     }
-    case ACTION_MOUSE_MOVE:
-    {
-      if (action.GetAmount(2) || action.GetAmount(3))
-      {
-        TriggerOSD();
-        return true;
-      }
-      break;
-    }
+    // A click, not a move: the OSD pauses the game, and a mouse gets nudged
     case ACTION_MOUSE_LEFT_CLICK:
     {
       TriggerOSD();
@@ -181,6 +173,8 @@ void CGameWindowFullScreen::OnInitWindow()
   // Switch resolution
   CServiceBroker::GetWinSystem()->GetGfxContext().SetFullScreenVideo(true); //! @todo
 
+  CServiceBroker::GetWinSystem()->SetLowLatencyPresentation(true);
+
   CGUIWindow::OnInitWindow();
 
   GAME::CDialogGameIndicators::SetOverGame(true);
@@ -212,6 +206,8 @@ void CGameWindowFullScreen::OnDeinitWindow(int nextWindowID)
   GAME::CDialogGameIndicators::SetOverGame(false);
 
   CGUIWindow::OnDeinitWindow(nextWindowID);
+
+  CServiceBroker::GetWinSystem()->SetLowLatencyPresentation(false);
 
   CServiceBroker::GetWinSystem()->GetGfxContext().SetFullScreenVideo(false); //! @todo
 }

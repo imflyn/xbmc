@@ -10,7 +10,6 @@
 
 #include "FileItem.h"
 #include "GUIDialogSubtitles.h"
-#include "GUIPassword.h"
 #include "ServiceBroker.h"
 #include "URL.h"
 #include "Util.h"
@@ -21,10 +20,9 @@
 #include "application/ApplicationPlayer.h"
 #include "cores/IPlayer.h"
 #include "dialogs/GUIDialogFileBrowser.h"
-#include "dialogs/GUIDialogYesNo.h"
+#include "filesystem/Directory.h"
 #include "guilib/GUIComponent.h"
 #include "guilib/GUIWindowManager.h"
-#include "profiles/ProfileManager.h"
 #include "resources/LocalizeStrings.h"
 #include "resources/ResourcesComponent.h"
 #include "settings/AdvancedSettings.h"
@@ -35,13 +33,14 @@
 #include "settings/lib/Setting.h"
 #include "settings/lib/SettingDefinitions.h"
 #include "settings/lib/SettingsManager.h"
+#include "storage/MediaManager.h"
 #include "utils/FileUtils.h"
 #include "utils/StringUtils.h"
 #include "utils/URIUtils.h"
 #include "utils/Variant.h"
 #include "utils/log.h"
-#include "video/VideoDatabase.h"
 #include "video/VideoStreamSelect.h"
+#include "video/guilib/VideoGUIUtils.h"
 
 #include <string>
 #include <vector>
@@ -158,6 +157,24 @@ std::string CGUIDialogSubtitleSettings::BrowseForSubtitle()
     strPath.clear();
   }
 
+  // The add-ons virtual source holds no subtitle files, and while present it keeps the file
+  // browser from falling back to local drives, leaving nothing to pick from without a source.
+  std::erase_if(shares,
+                [](const CMediaSource& share) { return URIUtils::IsAddonsPath(share.strPath); });
+  CServiceBroker::GetMediaManager().GetLocalDrives(shares);
+  CServiceBroker::GetMediaManager().GetNetworkLocations(shares);
+
+  const std::string itemDir{URIUtils::GetParentPath(strPath)};
+  // Exists() on an internet stream blocks the GUI thread on a network request.
+  if (!itemDir.empty() && !URIUtils::IsInternetStream(itemDir) &&
+      XFILE::CDirectory::Exists(itemDir))
+  {
+    CMediaSource& itemSource = shares.emplace_back();
+    itemSource.strName =
+        CServiceBroker::GetResourcesComponent().GetLocalizeStrings().Get(36041); // * Item folder
+    itemSource.strPath = itemDir;
+  }
+
   std::string strMask =
       ".utf|.utf8|.utf-8|.sub|.srt|.smi|.rt|.txt|.ssa|.aqt|.jss|.ass|.vtt|.idx|.zip|.sup";
 
@@ -232,30 +249,8 @@ void CGUIDialogSubtitleSettings::OnSettingAction(const std::shared_ptr<const CSe
 
 bool CGUIDialogSubtitleSettings::Save()
 {
-  const std::shared_ptr<CProfileManager> profileManager = CServiceBroker::GetSettingsComponent()->GetProfileManager();
-
-  if (!g_passwordManager.CheckSettingLevelLock(SettingLevel::Expert) &&
-      profileManager->GetMasterProfile().getLockMode() != LockMode::EVERYONE)
-    return true;
-
-  // prompt user if they are sure
-  if (!CGUIDialogYesNo::ShowAndGetInput(CVariant{12376}, CVariant{12377}))
-    return true;
-
-  // reset the settings
-  CVideoDatabase db;
-  if (!db.Open())
-    return true;
-
-  db.EraseAllVideoSettings();
-  db.Close();
-  const auto& components = CServiceBroker::GetAppComponents();
-  const auto appPlayer = components.GetComponent<CApplicationPlayer>();
-
-  CMediaSettings::GetInstance().GetDefaultVideoSettings() = appPlayer->GetVideoSettings();
-  CMediaSettings::GetInstance().GetDefaultVideoSettings().m_SubtitleStream = -1;
-  CServiceBroker::GetSettingsComponent()->GetSettings()->Save();
-
+  KODI::VIDEO::UTILS::MakeVideoSettingsDefault([](CVideoSettings& defaults)
+                                               { defaults.m_SubtitleStream = -1; });
   return true;
 }
 

@@ -9,11 +9,14 @@
 #include "ActiveAESink.h"
 
 #include "ActiveAE.h"
+#include "ServiceBroker.h"
 #include "cores/AudioEngine/AEResampleFactory.h"
 #include "cores/AudioEngine/Sinks/AESinkNULL.h"
 #include "cores/AudioEngine/Utils/AEBitstreamPacker.h"
 #include "cores/AudioEngine/Utils/AEStreamInfo.h"
 #include "cores/AudioEngine/Utils/AEUtil.h"
+#include "settings/Settings.h"
+#include "settings/SettingsComponent.h"
 #include "utils/EndianSwap.h"
 #include "utils/MemUtils.h"
 #include "utils/log.h"
@@ -261,6 +264,7 @@ void CActiveAESink::StateMachine(int signal, Protocol *port, Message *msg)
             m_device = *(data->device);
           }
           m_extError = false;
+          m_extFallback = false;
           m_extSilenceTimer.Set(0ms);
           m_extStreaming = false;
           ReturnBuffers();
@@ -282,6 +286,7 @@ void CActiveAESink::StateMachine(int signal, Protocol *port, Message *msg)
             reply.cacheTotal = m_sink->GetCacheTotal();
             reply.latency = m_sink->GetLatency();
             reply.hasVolume = m_sink->HasVolume();
+            reply.fallback = m_extFallback;
             m_state = S_TOP_CONFIGURED_IDLE;
             m_extTimeout = 10s;
             m_sinkLatency = (int64_t)(reply.latency * 1000);
@@ -303,7 +308,7 @@ void CActiveAESink::StateMachine(int signal, Protocol *port, Message *msg)
 
         case CSinkControlProtocol::FLUSH:
           ReturnBuffers();
-          // Pause also clears AE queues: only explicit stream flush discards device audio.
+          // Only discards device audio when asked to, as on a stream flush or pause.
           if (m_sink && *reinterpret_cast<const bool*>(msg->data))
             m_sink->Flush();
           msg->Reply(CSinkControlProtocol::ACC);
@@ -335,6 +340,12 @@ void CActiveAESink::StateMachine(int signal, Protocol *port, Message *msg)
 
         case CSinkControlProtocol::STREAMING:
           m_extStreaming = *(bool*)msg->data;
+          // A hold does not send STREAMING; the resume ending it does, as does a stop
+          m_fillerArmed = false;
+          return;
+
+        case CSinkControlProtocol::ARMFILLER:
+          m_fillerArmed = m_silenceFiller;
           return;
 
         case CSinkControlProtocol::SETSILENCETIMEOUT:
@@ -407,6 +418,7 @@ void CActiveAESink::StateMachine(int signal, Protocol *port, Message *msg)
         {
         case CSinkControlProtocol::STREAMING:
           m_extStreaming = *(bool*)msg->data;
+          m_fillerArmed = false;
           SetSilenceTimer();
           if (!m_extSilenceTimer.IsTimePast())
           {
@@ -476,6 +488,7 @@ void CActiveAESink::StateMachine(int signal, Protocol *port, Message *msg)
         {
         case CSinkControlProtocol::STREAMING:
           m_extStreaming = *(bool*)msg->data;
+          m_fillerArmed = false;
           SetSilenceTimer();
           m_extTimeout = 0ms;
           return;
@@ -958,9 +971,10 @@ void CActiveAESink::OpenSink()
   // WARNING: this changes format and does not use passthrough
   m_sinkFormat = m_requestedFormat;
 
-  if (m_extReserved)
+  if (m_extReserved || m_extFallback)
   {
-    CLog::LogF(LOGDEBUG, "device {} is reserved, discarding output", device);
+    CLog::LogF(LOGDEBUG, "device {} is {}, discarding output", device,
+               m_extReserved ? "reserved" : "not available");
     auto nullSink = std::make_unique<CAESinkNULL>(m_reservedCacheTotal, m_reservedLatency);
     if (nullSink->Initialize(m_sinkFormat, device))
       m_sink = std::move(nullSink);
@@ -980,6 +994,21 @@ void CActiveAESink::OpenSink()
       m_sinkFormat = m_requestedFormat;
       CLog::LogF(LOGDEBUG, "trying to open device {}", device);
       m_sink = CAESinkFactory::Create(device, m_sinkFormat);
+    }
+
+    // Opened under the NULL driver, so the engine sees the device as absent and reopens it
+    // when devices change. The null sink takes PCM, and a raw stream only once IEC packed.
+    if (!m_sink && (!passthrough || m_needIecPack))
+    {
+      CLog::LogF(LOGWARNING, "no device could be opened, discarding output");
+      m_sinkFormat = m_requestedFormat;
+      auto nullSink = std::make_unique<CAESinkNULL>(m_reservedCacheTotal, m_reservedLatency);
+      device = "NULL:" + dev.name;
+      if (nullSink->Initialize(m_sinkFormat, device))
+      {
+        m_sink = std::move(nullSink);
+        m_extFallback = true;
+      }
     }
   }
 
@@ -1008,7 +1037,7 @@ void CActiveAESink::OpenSink()
     m_sinkFormat.m_dataFormat = AE_FMT_S32NE;
 #endif
 
-  if (!m_extReserved)
+  if (!m_extReserved && !m_extFallback)
   {
     m_reservedCacheTotal = std::chrono::duration<double>(m_sink->GetCacheTotal());
     m_reservedLatency = std::chrono::duration<double>(m_sink->GetLatency());
@@ -1042,6 +1071,11 @@ void CActiveAESink::OpenSink()
     m_sampleOfSilence.pkt->nb_samples = 0;
     m_sampleOfSilence.pkt->pause_burst_ms = m_sinkFormat.m_streamInfo.GetDuration();
   }
+
+  const auto settingsComponent = CServiceBroker::GetSettingsComponent();
+  const auto settings = settingsComponent ? settingsComponent->GetSettings() : nullptr;
+  m_silenceFiller = passthrough && settings && settings->GetBool("audiooutput.silencefiller");
+  m_fillerArmed = false;
 
   m_swapState = CHECK_SWAP;
 }
@@ -1093,12 +1127,23 @@ unsigned int CActiveAESink::OutputSamples(CSampleBuffer* samples)
       {
         m_packer->Reset();
         m_packer->Pack(m_sinkFormat.m_streamInfo, buffer[0], frames);
+        // Content is the hold over.
+        m_fillerArmed = false;
       }
       else if (samples->pkt->pause_burst_ms > 0)
       {
         // construct a pause burst if we have already output valid audio
         bool burst = m_extStreaming && (m_packer->GetBuffer()[0] != 0);
-        if (!m_packer->PackPause(m_sinkFormat.m_streamInfo, samples->pkt->pause_burst_ms, burst))
+        // Sync gaps request arbitrary lengths and stay as pause bursts.
+        bool filled = false;
+        const bool wholeFrame = samples->pkt->pause_burst_ms ==
+                                static_cast<int>(m_sinkFormat.m_streamInfo.GetDuration());
+        // Only during a hold: repeating a burst across any other gap is audible.
+        if (m_silenceFiller && m_fillerArmed && wholeFrame)
+          filled = m_packer->PackLastBurst();
+        // Not skipSwap: the retained burst is copied in fresh and still needs it.
+        if (!filled &&
+            !m_packer->PackPause(m_sinkFormat.m_streamInfo, samples->pkt->pause_burst_ms, burst))
           skipSwap = true;
       }
       else
@@ -1184,7 +1229,14 @@ unsigned int CActiveAESink::OutputSamples(CSampleBuffer* samples)
   }
 
   if (m_requestedFormat.m_dataFormat == AE_FMT_RAW)
+  {
+    // A packet dropped for a/v sync has no frames and never enters the loop above. Query the
+    // sink anyway, otherwise the engine is told the sink holds no audio at all and the next
+    // sync error measurements are off by the whole sink delay.
+    if (totalFrames == 0)
+      m_sink->GetDelay(status);
     m_stats->UpdateSinkDelay(status, samples->pool ? 1 : 0);
+  }
 
   return status.delay * 1000;
 }

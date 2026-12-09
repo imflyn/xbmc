@@ -593,12 +593,13 @@ KODI_HANDLE CInputStreamAddon::cb_get_stream_transfer(KODI_HANDLE handle,
   return demuxStream;
 }
 
-void CInputStreamAddon::EnableStream(int streamId, bool enable)
+bool CInputStreamAddon::EnableStream(int streamId, bool enable)
 {
   if (!m_ifc.inputstream->toAddon->enable_stream)
-    return;
+    return false;
 
   m_ifc.inputstream->toAddon->enable_stream(m_ifc.inputstream, streamId, enable);
+  return true;
 }
 
 bool CInputStreamAddon::OpenStream(int streamId)
@@ -639,7 +640,10 @@ bool CInputStreamAddon::SeekTime(double time, bool backward, double* startpts)
     return true;
   }
 
-  return m_ifc.inputstream->toAddon->demux_seek_time(m_ifc.inputstream, time, backward, startpts);
+  // add-ons receive startpts as a reference, so never pass null
+  double unusedStartPts{DVD_NOPTS_VALUE};
+  return m_ifc.inputstream->toAddon->demux_seek_time(m_ifc.inputstream, time, backward,
+                                                     startpts ? startpts : &unusedStartPts);
 }
 
 void CInputStreamAddon::AbortDemux()
